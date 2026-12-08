@@ -1,0 +1,189 @@
+{
+  "dataset_metadata": {
+    "name": "LogiTHON Demo Logistics Partner Directory",
+    "data_source": "demo",
+    "disclaimer": "Fictional sample demonstration organizations for LogiTHON 3.0. All entries are marked as fictional demo records with unverified availability."
+  },
+  "records": [
+    {
+      "partner_id": "PTR-FF-001",
+      "organization_name": "Coromandel Global Freight Solutions (Fictional Demo)",
+      "service_type": "freight_forwarder",
+      "service_areas": ["Chennai", "Tamil Nadu", "India", "Singapore"],
+      "supported_port_ids": ["PORT-INMAA", "PORT-INENR", "PORT-INKAT", "PORT-MAA-AIR", "PORT-SGSIN", "PORT-SIN-AIR"],
+      "supported_port_codes": ["INMAA", "INENR", "INKAT", "MAA", "SGSIN", "SIN"],
+      "supported_cargo_types": ["electronics", "general_cargo", "machinery", "containerized"],
+      "certifications": ["FIATA", "MTO", "ISO-9001"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "exports@coromandelfreight.example.com",
+        "phone": "+91-44-4000-1101",
+        "website": "https://coromandelfreight.example.com"
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo partner representing South India to ASEAN LCL/FCL electronics forwarding."
+    },
+    {
+      "partner_id": "PTR-FF-002",
+      "organization_name": "BayLine Multimodal Logistics (Fictional Demo)",
+      "service_type": "freight_forwarder",
+      "service_areas": ["Chennai", "Ennore", "India", "Singapore", "Malaysia"],
+      "supported_port_ids": ["PORT-INMAA", "PORT-INENR", "PORT-SGSIN", "PORT-MYPKG"],
+      "supported_port_codes": ["INMAA", "INENR", "SGSIN", "MYPKG"],
+      "supported_cargo_types": ["general_cargo", "automotive", "industrial_equipment", "containerized"],
+      "certifications": ["FIATA", "AEO"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "ops@baylinelogistics.example.com",
+        "phone": "+91-44-4000-1102",
+        "website": null
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo partner for ocean FCL and Ro-Ro lanes."
+    },
+    {
+      "partner_id": "PTR-FF-003",
+      "organization_name": "AeroSea Express India (Fictional Demo)",
+      "service_type": "freight_forwarder",
+      "service_areas": ["Chennai", "Mumbai", "India", "Singapore", "UAE"],
+      "supported_port_ids": ["PORT-MAA-AIR", "PORT-SIN-AIR", "PORT-INMAA", "PORT-INNSA", "PORT-SGSIN", "PORT-AEJEA"],
+      "supported_port_codes": ["MAA", "SIN", "INMAA", "INNSA", "SGSIN", "AEJEA"],
+      "supported_cargo_types": ["electronics", "pharma", "high_value", "general_cargo"],
+      "certifications": ["IATA", "FIATA", "ISO-9001"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "airsea@aerosea.example.com",
+        "phone": "+91-44-4000-1103",
+        "website": "https://aerosea.example.com"
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo dual-mode forwarder for urgent air and ocean electronics cargo."
+    },
+    {
+      "partner_id": "PTR-OCB-001",
+      "organization_name": "Madras Harbor Customs & Compliance LLP (Fictional Demo)",
+      "service_type": "origin_customs_broker",
+      "service_areas": ["Chennai", "Ennore", "Kattupalli", "Tamil Nadu", "India"],
+      "supported_port_ids": ["PORT-INMAA", "PORT-INENR", "PORT-INKAT", "PORT-MAA-AIR"],
+      "supported_port_codes": ["INMAA", "INENR", "INKAT", "MAA"],
+      "supported_cargo_types": ["electronics", "general_cargo", "machinery", "textiles", "containerized"],
+      "certifications": ["CBIC-Licensed", "AEO-LO"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "customs@madrasharborcb.example.com",
+        "phone": "+91-44-4000-2201",
+        "website": "https://madrasharborcb.example.com"
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo Indian origin customs broker for export shipping bills and electronics HS classification."
+    },
+    {
+      "partner_id": "PTR-OCB-002",
+      "organization_name": "Southern Trade Clearances (Fictional Demo)",
+      "service_type": "origin_customs_broker",
+      "service_areas": ["Chennai", "Kattupalli", "Tamil Nadu", "India"],
+      "supported_port_ids": ["PORT-INMAA", "PORT-INKAT"],
+      "supported_port_codes": ["INMAA", "INKAT"],
+      "supported_cargo_types": ["general_cargo", "textiles", "automotive"],
+      "certifications": ["CBIC-Licensed"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "desk@southerntradeclear.example.com",
+        "phone": "+91-44-4000-2202",
+        "website": null
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo origin customs broker for general containerized exports."
+    },
+    {
+      "partner_id": "PTR-DCB-001",
+      "organization_name": "Lion City Customs & Trade Advisory (Fictional Demo)",
+      "service_type": "destination_customs_broker",
+      "service_areas": ["Singapore"],
+      "supported_port_ids": ["PORT-SGSIN", "PORT-SIN-AIR"],
+      "supported_port_codes": ["SGSIN", "SIN"],
+      "supported_cargo_types": ["electronics", "general_cargo", "machinery", "pharma", "containerized"],
+      "certifications": ["Singapore-Customs-Declaring-Agent", "ISO-9001"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "imports@lioncitycustoms.example.sg",
+        "phone": "+65-6000-3301",
+        "website": "https://lioncitycustoms.example.sg"
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo Singapore import clearance specialist for TradeNet permits and GST compliance."
+    },
+    {
+      "partner_id": "PTR-DCB-002",
+      "organization_name": "Straits Port Clearance Services (Fictional Demo)",
+      "service_type": "destination_customs_broker",
+      "service_areas": ["Singapore", "Port Klang", "Malaysia"],
+      "supported_port_ids": ["PORT-SGSIN", "PORT-MYPKG"],
+      "supported_port_codes": ["SGSIN", "MYPKG"],
+      "supported_cargo_types": ["general_cargo", "machinery", "containerized"],
+      "certifications": ["ASEAN-Trade-Broker"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "clearance@straitsport.example.sg",
+        "phone": "+65-6000-3302",
+        "website": null
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo ASEAN destination clearance broker."
+    },
+    {
+      "partner_id": "PTR-TRN-001",
+      "organization_name": "Tamil Nadu Container Haulage Pvt Ltd (Fictional Demo)",
+      "service_type": "transporter",
+      "service_areas": ["Chennai", "Sriperumbudur", "Oragadam", "Ennore", "Kattupalli", "Tamil Nadu"],
+      "supported_port_ids": ["PORT-INMAA", "PORT-INENR", "PORT-INKAT", "PORT-MAA-AIR"],
+      "supported_port_codes": ["INMAA", "INENR", "INKAT", "MAA"],
+      "supported_cargo_types": ["electronics", "general_cargo", "containerized", "machinery"],
+      "certifications": ["GPS-Fleet", "ISO-9001"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "dispatch@tncontainerhaulage.example.com",
+        "phone": "+91-44-4000-4401",
+        "website": "https://tncontainerhaulage.example.com"
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo first-mile drayage and closed-body carton transport from Chennai industrial corridors to ports."
+    },
+    {
+      "partner_id": "PTR-TRN-002",
+      "organization_name": "East Coast Cargo Movers (Fictional Demo)",
+      "service_type": "transporter",
+      "service_areas": ["Chennai", "Ennore", "Tamil Nadu"],
+      "supported_port_ids": ["PORT-INMAA", "PORT-INENR"],
+      "supported_port_codes": ["INMAA", "INENR"],
+      "supported_cargo_types": ["general_cargo", "automotive", "industrial_equipment"],
+      "certifications": ["Heavy-Haul-Permit"],
+      "verification_status": "demo_unverified",
+      "contact_info": {
+        "email": "booking@eastcoastmovers.example.com",
+        "phone": "+91-44-4000-4402",
+        "website": null
+      },
+      "availability_status": "unverified",
+      "is_fictional_demo": true,
+      "data_source": "demo",
+      "notes": "Fictional demo regional fleet serving Chennai and Ennore terminals."
+    }
+  ]
+}

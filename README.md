@@ -51,8 +51,11 @@ planning-agent/
 │   ├── blocker_classifier.py     # Evidence-based severity & risk-nature classifier
 │   ├── blocker_detector.py       # Deterministic rule engine (docs, tasks, collabs, shipment)
 │   ├── blocker_service.py        # Deduplicated lifecycle, task creation & blocker events
-│   ├── collaboration_service.py  # Collaboration invitations, responses, tasks & activity logs
-│   ├── data_loader.py            # JSON / Pandas / SQLite / PostgreSQL repository
+│   ├── collaboration_service.py  # Collaboration invitations, responses, tasks & atomic outbox
+│   ├── coordinator_agent.py      # Stage 9.3 Coordinator Agent, bounded cascades & lease checks
+│   ├── coordinator_planner.py    # Deterministic coordination phase & delegation rules
+│   ├── coordinator_service.py    # Shipment coordination context, atomic dedup & snapshots
+│   ├── data_loader.py            # JSON / WAL journal / Pandas / SQLite / PostgreSQL repository
 │   ├── document_agent.py         # Document Agent orchestrator (classify->extract->validate->events)
 │   ├── document_classifier.py    # Keyword, filename & safe optional LLM document classifier
 │   ├── document_extractor.py     # PyMuPDF, python-docx, openpyxl, TXT & OCR adapters
@@ -61,13 +64,20 @@ planning-agent/
 │   ├── document_validator.py     # Field rules, shipment cross-checks & checklist evaluator
 │   ├── event_delivery_service.py # Per-recipient deliveries, atomic claims, leases & retries
 │   ├── event_service.py          # Validated, idempotent shared inter-agent event service
+│   ├── notification_adapters.py  # In-app + mock email/SMS adapters (no live external send)
 │   ├── partner_matcher.py        # Role-based logistics partner discovery
 │   ├── planning_agent.py         # LangGraph pipeline orchestrator
 │   ├── port_recommender.py       # Origin & destination port filtering and ranking
 │   ├── recommendation_scorer.py  # Transparent weighted advisory scoring engine
 │   ├── route_recommender.py      # Route matching & port-reference validation
 │   ├── schemas.py                # Pydantic v2 domain and API schemas
-│   └── shipment_analyzer.py      # Cargo, volume/weight, mode & missing-info rules
+│   ├── shipment_analyzer.py      # Cargo, volume/weight, mode & missing-info rules
+│   ├── update_agent.py           # Update Agent consuming UPDATE_AGENT Stage 6.1 deliveries
+│   ├── update_event_handler.py   # Verified stakeholder resolution & update orchestration
+│   ├── update_message_builder.py # Sanitized role messages + hallucination-guarded LLM polish
+│   ├── update_service.py         # Idempotent update/notification storage & inbox read state
+│   ├── update_templates.py       # Deterministic templates for all 24 AgentEventType values
+│   └── workflow_outbox.py        # Transactional workflow outbox builders & bounded retry dispatcher
 ├── data/
 │   ├── partners.json             # Fictional demo logistics partner directory
 │   ├── ports.json                # Demo seaports & air-cargo hubs
@@ -83,6 +93,12 @@ planning-agent/
 │   ├── test_blocker_events.py
 │   ├── test_blocker_service.py
 │   ├── test_collaboration.py
+│   ├── test_coordinator_agent.py
+│   ├── test_coordinator_api.py
+│   ├── test_coordinator_events.py
+│   ├── test_coordinator_persistence.py
+│   ├── test_coordinator_planner.py
+│   ├── test_coordinator_service.py
 │   ├── test_data_loader.py
 │   ├── test_document_agent.py
 │   ├── test_document_api.py
@@ -100,7 +116,14 @@ planning-agent/
 │   ├── test_route_recommender.py
 │   ├── test_schemas.py
 │   ├── test_shipment_analyzer.py
-│   └── test_tasks.py
+│   ├── test_stage9_integration.py
+│   ├── test_tasks.py
+│   ├── test_update_agent.py
+│   ├── test_update_api.py
+│   ├── test_update_event_handler.py
+│   ├── test_update_events.py
+│   ├── test_update_message_builder.py
+│   └── test_update_service.py
 ├── .env.example
 ├── README.md
 └── requirements.txt
@@ -159,7 +182,18 @@ LLM_ENABLED=false
 
 # FastAPI CORS allowed origins
 CORS_ORIGINS=http://localhost:3000,http://localhost:5173
+
+# Auth secrets for local testing (override with vault-managed secrets outside local dev)
+# INTERNAL_AGENT_AUTH_TOKEN=<set-local-agent-token>
+# USER_AUTH_SECRET=<set-local-user-jwt-secret>
+
+# Coordinator & Workflow Outbox (Stage 9.3 - off by default for backwards compatibility)
+EMIT_WORKFLOW_EVENTS=false
+WORKFLOW_OUTBOX_MAX_ATTEMPTS=5
+COORDINATOR_MAX_CASCADE_ROUNDS=3
 ```
+
+To mint a temporary local demo Bearer token without committing secrets, set `USER_AUTH_SECRET` in your local `.env` and call `app.api.create_signed_user_token("EXP001")` from a local shell session. Internal agent routes require `X-Internal-Agent-Token` + `X-Authenticated-Agent`.
 
 ---
 
@@ -494,12 +528,67 @@ All blocker endpoints enforce end-user Bearer authentication or server-side auth
 
 ---
 
-## Demo Data, Stage 5–8 Limitations
+## Update Agent (Stage 9.1)
+
+### Architecture
+
+1. **`update_templates.py` & `UpdateMessageBuilder` (`app/update_message_builder.py`):** Renders deterministic category, severity, and stakeholder-specific copy across all 23 `AgentEventType` values using verified event payloads only. Optional LLM polish (`LLM_ENABLED=true`) is strictly schema- and fact-validated to reject fabricated vessel names, dates, customs clearances, approvals, or task completions.
+2. **`NotificationAdapter` (`app/notification_adapters.py`):** Provides `InAppNotificationAdapter` (records `sent` when persisted in the workspace inbox) plus `MockEmailNotificationAdapter` and `MockSMSNotificationAdapter` (record `prepared`, or `failed` safely on transport failure without impacting in-app notifications). No live emails/SMS/WhatsApp are dispatched.
+3. **`UpdateService` (`app/update_service.py`):** Persists `ShipmentUpdate` (`shipment_updates`) and `NotificationRecord` (`notifications`) records idempotently using unique keys (`upd:...`, `ntf:...`), preventing duplicate records under at-least-once delivery.
+4. **`UpdateEventHandler` (`app/update_event_handler.py`) & `UpdateAgent` (`app/update_agent.py`):** Consumes `EventDelivery` items assigned strictly to `AgentName.UPDATE_AGENT`, resolves concrete targets from shipment ownership and `CollaborationStatus.ACCEPTED` records only, and applies Stage 6.1 atomic claiming, retries, and lease recovery.
+
+### Update & Notification API Endpoints & Privacy Controls
+
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/shipments/{shipment_id}/updates` | List shipment updates (requires shipment access) |
+| `GET` | `/api/v1/updates/{update_id}` | Get single update (enforces shipment access) |
+| `GET` | `/api/v1/shipments/{shipment_id}/notifications` | List notifications strictly scoped to authenticated actor |
+| `PATCH` | `/api/v1/notifications/{notification_id}/read` | Mark caller's own notification read (`403` otherwise) |
+| `POST` | `/api/v1/agents/update_agent/deliveries/process` | Internal `UPDATE_AGENT`-only delivery trigger (`401`/`403` to users) |
+
+---
+
+## Coordinator Agent & 5-Agent Orchestration (Stage 9.3)
+
+### End-to-End 5-Agent Workflow
+
+1. **Logistics Planning Agent (`app/planning_agent.py`):** Analyzes cargo specs, scores ports/routes/partners, persists `LogisticsPlanResponse`, and (when `EMIT_WORKFLOW_EVENTS=true`) records transactional `SHIPMENT_CREATED` (`platform_service`) + `PLAN_GENERATED` (`logistics_planning_agent`) outbox events.
+2. **Collaboration & Tasks (`app/collaboration_service.py`):** Invites/responds to partners and manages tasks, atomically saving `WorkflowEventOutboxRecord` entries attributed to `AgentName.PLATFORM_SERVICE`.
+3. **Document Agent (`app/document_agent.py`, `app/document_service.py`):** Classifies, extracts, validates (`pdf`, `docx`, `xlsx`, `png`, `jpg`, `txt`), and emits `DOCUMENT_*` events under `AgentName.DOCUMENT_AGENT`.
+4. **Blocker Agent (`app/blocker_agent.py`, `app/blocker_service.py`):** Consumes `BLOCKER_AGENT` deliveries, detects document/task/collaboration blockers deterministically, and publishes `BLOCKER_*` lifecycle events without self-looping.
+5. **Update Agent (`app/update_agent.py`, `app/update_service.py`):** Consumes `UPDATE_AGENT` deliveries and generates sanitized `ShipmentUpdate` records + private `NotificationRecord` inbox items (`IN_APP` `sent`, `EMAIL_MOCK`/`SMS_MOCK` `prepared`).
+6. **Coordinator Agent (`app/coordinator_planner.py`, `app/coordinator_service.py`, `app/coordinator_agent.py`):**
+   - Consumes strictly `AgentName.COORDINATOR_AGENT` deliveries (`coordinator_processed_events` table with `UniqueConstraint("shipment_id", "consumer_idempotency_key")` committed atomically alongside `ShipmentCoordinationState`; crash-recoverable `_tx_journal.json` WAL for JSON demo mode).
+   - Runs **bounded multi-round cascades** in deterministic order: **Document Agent → Blocker Agent → Coordinator Reevaluation → Update Agent**, capped by `max_cascade_rounds` (default `3`), returning `remaining_pending_deliveries`, `remaining_unprocessed_documents`, and `more_work_available`.
+   - Keeps `coordination_phase` (`initialized`, `planning_ready`, `awaiting_action`, `attention_required`, `coordination_active`) strictly separate from physical shipment status and never claims bookings, customs clearance, or delivery completion.
+   - Retries failed `WorkflowEventOutboxRecord` items idempotently (`WorkflowOutboxService`) without creating duplicate events.
+
+### Coordinator API Endpoints & Access Boundaries
+
+| Method | Path | Auth Boundary | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/agents/coordinator_agent/deliveries/process` | Internal `COORDINATOR_AGENT` only (`401`/`403` to users & other agents) | Recover expired leases (`recover_leases=true`), retry failed workflow outbox items, drain `COORDINATOR_AGENT` deliveries, and run bounded cascade |
+| `POST` | `/api/v1/shipments/{shipment_id}/coordinate` | End-user Bearer + `_authorize_shipment_access` (`403` if `recover_leases=true`) | Shipment-scoped 4-step coordination run for authorized exporter or `ACCEPTED` collaborator `partner_user_id` |
+| `GET` | `/api/v1/shipments/{shipment_id}/coordination` | End-user Bearer + `_authorize_shipment_access` | Inspect current `coordination_phase`, counts, and pending delivery backlog |
+
+### Coordinator Configuration Flags
+
+- `EMIT_WORKFLOW_EVENTS=false` *(disabled by default for Stage 1–9.2 backward compatibility; set `true` in integrated workflows)*
+- `WORKFLOW_OUTBOX_MAX_ATTEMPTS=5`
+- `COORDINATOR_MAX_CASCADE_ROUNDS=3`
+
+---
+
+## Demo Data, Stage 5–9.1 Limitations
 
 - **Fictional partners:** All records in `data/partners.json` are labelled `(Fictional Demo)` with `is_fictional_demo: true`, `verification_status: "demo_unverified"`, and `availability_status: "unverified"`. Set `ALLOW_DEMO_COLLABORATIONS=false` to reject invitations to fictional demo partners.
 - **Unverified schedules and rates:** Demo routes in `data/routes.json` do not include carrier schedules, transit times (`null`), or freight rates.
 - **Reference city coordinates:** Distance calculations automatically resolve 9 built-in reference cities (`REFERENCE_CITY_COORDINATES`); other cities require caller-supplied coordinates or fall back to text matching with `distance_km: null`.
 - **Advisory scoring only:** All `match_score` values are heuristic suitability scores (`ScoreBreakdown.is_advisory = true`), never guarantees of capacity, pricing, or sailing schedules.
+- **Stakeholder identity separation (Stage 9.2):** Business directory IDs (`partner_id`, e.g., `PTR-FF-001`) represent partner organizations rather than login accounts. Collaborator access to shipment resources and stakeholder notifications requires an `ACCEPTED` `CollaborationRecord` bound to the authenticated user identity via `partner_user_id`.
+- **Single-process JSON vs. SQLite/PostgreSQL concurrency:** JSON persistence uses an in-process `threading.RLock()` and `_tx_journal.json` WAL recovery for single-process demo use only. Multi-process / multi-worker deployments must use `DATA_BACKEND=sqlite` (WAL mode) or `DATA_BACKEND=postgresql`.
+- **On-demand agent & outbox execution (Stage 9.2–9.3):** Pending deliveries and workflow outbox retries execute on demand via `POST /api/v1/agents/coordinator_agent/deliveries/process` or `POST /api/v1/shipments/{shipment_id}/coordinate` (or an external cron/supervisor polling the Coordinator endpoint) without Redis, Kafka, or Celery.
 - **No live messaging, async broker, or auto-booking:** Invitations are stored as `"invited"` and require explicit partner response (`"accepted"` or `"rejected"`); events and deliveries persist synchronously in JSON/SQLite/PostgreSQL without Redis, Kafka, or Celery yet. Authentication/authorization integrates with the main backend via `get_authenticated_source_agent` and `get_authenticated_shipment_actor`.
 - **OCR & Malware Scanning:** Local OCR requires an external Tesseract binary (`tesseract` on PATH) and defaults to reporting `ocr_unavailable` when absent; malware scanning defaults to `not_performed` until an external AV integration is plugged in. Validation does not certify legal or customs compliance.
 

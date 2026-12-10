@@ -42,6 +42,7 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         math.sin(d_phi / 2.0) ** 2
         + math.cos(phi1) * math.cos(phi2) * (math.sin(d_lambda / 2.0) ** 2)
     )
+    a = max(0.0, min(1.0, a))
     return round(2.0 * radius_km * math.atan2(math.sqrt(a), math.sqrt(1.0 - a)), 2)
 
 

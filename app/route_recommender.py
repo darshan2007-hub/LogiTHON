@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.data_loader import LogisticsDataLoader
 from app.recommendation_scorer import RecommendationScorer
-from app.schemas import PortRecord, RouteRecommendation, RouteRecord, RouteType
+from app.schemas import PortRecord, PortType, RouteRecommendation, RouteRecord, RouteType
 
 
 class InvalidPortReferenceError(ValueError):
@@ -50,7 +50,9 @@ class RouteRecommender:
         if origin.port_code != route.origin_port_code or dest.port_code != route.destination_port_code:
             return f"Route '{route.route_id}' has mismatched port_code vs ports catalog."
 
-        if origin.port_type.value != route.mode or dest.port_type.value != route.mode:
+        origin_valid = origin.port_type.value == route.mode or origin.port_type == PortType.MULTIMODAL
+        dest_valid = dest.port_type.value == route.mode or dest.port_type == PortType.MULTIMODAL
+        if not origin_valid or not dest_valid:
             return f"Route '{route.route_id}' mode '{route.mode}' mismatches endpoint port types."
 
         for tp_id, tp_code in zip(route.transshipment_port_ids, route.transshipment_ports):
@@ -157,9 +159,10 @@ class RouteRecommender:
                 )
 
             # Never expose unverified transit times or frequencies as verified facts
-            transit_min = route.estimated_transit_days_min if route.verified else None
-            transit_max = route.estimated_transit_days_max if route.verified else None
-            service_freq = route.service_frequency if route.verified else None
+            is_verified_source = route.verified and route.data_source == "verified"
+            transit_min = route.estimated_transit_days_min if is_verified_source else None
+            transit_max = route.estimated_transit_days_max if is_verified_source else None
+            service_freq = route.service_frequency if is_verified_source else None
 
             if transit_min is None or transit_max is None:
                 schedule_note = "transit time unverified (null)"

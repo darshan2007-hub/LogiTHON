@@ -14,7 +14,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -56,6 +56,15 @@ def sanitize_delivery_error(raw_error: str) -> str:
     return (cleaned or "Delivery processing failed.")[:500]
 
 
+DELIVERABLE_AGENTS: Tuple[AgentName, ...] = (
+    AgentName.LOGISTICS_PLANNING_AGENT,
+    AgentName.DOCUMENT_AGENT,
+    AgentName.BLOCKER_AGENT,
+    AgentName.UPDATE_AGENT,
+    AgentName.COORDINATOR_AGENT,
+)
+
+
 def resolve_broadcast_recipients(
     *,
     source_agent: AgentName,
@@ -65,7 +74,7 @@ def resolve_broadcast_recipients(
     """Determine delivery recipients for targeted vs broadcast events.
 
     Targeted events (`target_agent` set) produce one recipient.
-    Broadcast events (`target_agent` is None) target all known agents except `source_agent`
+    Broadcast events (`target_agent` is None) target all AI worker agents except `source_agent`
     by default, or the explicit deduplicated `broadcast_recipients` list when provided.
     """
     if target_agent is not None:
@@ -78,7 +87,7 @@ def resolve_broadcast_recipients(
                 deduped.append(agent)
         return deduped
 
-    return [agent for agent in AgentName if agent != source_agent]
+    return [agent for agent in DELIVERABLE_AGENTS if agent != source_agent]
 
 
 class EventDeliveryService:
@@ -161,11 +170,13 @@ class EventDeliveryService:
         self,
         agent_name: AgentName,
         *,
+        shipment_id: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> List[EventDelivery]:
         """List deliveries currently claimable by agent_name (pending or due retries)."""
         return self.data_loader.list_deliveries_for_agent(
             agent_name=agent_name,
+            shipment_id=shipment_id,
             pending_only=True,
             now=now,
         )
@@ -174,13 +185,15 @@ class EventDeliveryService:
         self,
         agent_name: AgentName,
         *,
+        shipment_id: Optional[str] = None,
         delivery_status: Optional[DeliveryStatus] = None,
         pending_only: bool = False,
         now: Optional[datetime] = None,
     ) -> List[EventDelivery]:
-        """List deliveries assigned to agent_name with optional status/claimability filters."""
+        """List deliveries assigned to agent_name with optional shipment/status/claimability filters."""
         return self.data_loader.list_deliveries_for_agent(
             agent_name=agent_name,
+            shipment_id=shipment_id,
             delivery_status=delivery_status,
             pending_only=pending_only,
             now=now,

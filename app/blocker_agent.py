@@ -8,7 +8,7 @@ from typing import FrozenSet, List, Optional
 
 from app.blocker_service import BlockerService
 from app.data_loader import LogisticsDataLoader, RecordNotFoundError
-from app.event_delivery_service import DeliveryStateError, EventDeliveryService
+from app.event_delivery_service import DeliveryStateError, EventDeliveryService, sanitize_delivery_error
 from app.event_service import EventService
 from app.schemas import (
     AgentEvent,
@@ -46,6 +46,7 @@ RELEVANT_BLOCKER_INPUT_EVENTS: FrozenSet[AgentEventType] = frozenset(
         AgentEventType.PARTNER_ACCEPTED,
         AgentEventType.PARTNER_REJECTED,
         AgentEventType.TASK_CREATED,
+        AgentEventType.TASK_UPDATED,
         AgentEventType.TASK_COMPLETED,
         AgentEventType.SHIPMENT_STATUS_CHANGED,
     }
@@ -162,11 +163,20 @@ class BlockerAgent:
                 actor_id=AgentName.BLOCKER_AGENT.value,
                 correlation_id=event.correlation_id,
             )
-            processed = self.delivery_service.mark_delivery_processed(
-                claimed.delivery_id,
-                acting_agent=AgentName.BLOCKER_AGENT,
-                now=current_time,
-            )
+            try:
+                processed = self.delivery_service.mark_delivery_processed(
+                    claimed.delivery_id,
+                    acting_agent=AgentName.BLOCKER_AGENT,
+                    now=current_time,
+                )
+            except DeliveryStateError as exc:
+                latest = self.delivery_service.get_delivery(claimed.delivery_id)
+                return BlockerDeliveryOutcome(
+                    delivery=latest,
+                    event=event,
+                    analysis=analysis,
+                    error=sanitize_delivery_error(str(exc)),
+                )
             return BlockerDeliveryOutcome(
                 delivery=processed,
                 event=event,
@@ -174,28 +184,31 @@ class BlockerAgent:
             )
 
         except (RecordNotFoundError, ValueError) as exc:
+            safe_err = sanitize_delivery_error(str(exc))
             failed = self.delivery_service.mark_delivery_failed(
                 claimed.delivery_id,
                 acting_agent=AgentName.BLOCKER_AGENT,
-                error_detail=str(exc),
+                error_detail=safe_err,
                 retryable=False,
                 now=current_time,
             )
-            return BlockerDeliveryOutcome(delivery=failed, error=str(exc))
+            return BlockerDeliveryOutcome(delivery=failed, error=failed.error_detail or safe_err)
 
         except Exception as exc:
+            safe_err = sanitize_delivery_error(str(exc))
             failed = self.delivery_service.mark_delivery_failed(
                 claimed.delivery_id,
                 acting_agent=AgentName.BLOCKER_AGENT,
-                error_detail=str(exc),
+                error_detail=safe_err,
                 retryable=True,
                 now=current_time,
             )
-            return BlockerDeliveryOutcome(delivery=failed, error=str(exc))
+            return BlockerDeliveryOutcome(delivery=failed, error=failed.error_detail or safe_err)
 
     def process_pending_deliveries(
         self,
         *,
+        shipment_id: Optional[str] = None,
         worker_id: Optional[str] = None,
         lease_seconds: Optional[int] = None,
         now: Optional[datetime] = None,
@@ -204,10 +217,12 @@ class BlockerAgent:
         """Claim and process claimable deliveries assigned strictly to BLOCKER_AGENT."""
         current_time = now or datetime.now(timezone.utc)
         pending = self.delivery_service.list_pending_deliveries(
-            AgentName.BLOCKER_AGENT, now=current_time
+            AgentName.BLOCKER_AGENT, shipment_id=shipment_id, now=current_time
         )
         outcomes: List[BlockerDeliveryOutcome] = []
         for delivery in pending[:max_items]:
+            if shipment_id is not None and delivery.shipment_id != shipment_id:
+                continue
             try:
                 outcome = self.process_delivery(
                     delivery.delivery_id,

@@ -127,64 +127,71 @@ class DocumentService:
         )
 
         self.storage.save_bytes(validated.storage_key, data)
-        now = datetime.now(timezone.utc)
-        doc_id = f"DOC-{uuid.uuid4().hex[:12].upper()}"
-        initial_status = (
-            DocumentStatus.QUARANTINED
-            if scan_status == MalwareScanStatus.QUARANTINED
-            else DocumentStatus.UPLOADED
-        )
+        try:
+            now = datetime.now(timezone.utc)
+            doc_id = f"DOC-{uuid.uuid4().hex[:12].upper()}"
+            initial_status = (
+                DocumentStatus.QUARANTINED
+                if scan_status == MalwareScanStatus.QUARANTINED
+                else DocumentStatus.UPLOADED
+            )
 
-        metadata = DocumentMetadata(
-            document_id=doc_id,
-            shipment_id=shipment_id,
-            original_filename=validated.safe_original_filename,
-            file_format=validated.file_format,
-            mime_type=validated.canonical_mime_type,
-            file_size=validated.file_size,
-            checksum_sha256=validated.checksum_sha256,
-            upload_timestamp=now,
-            uploaded_by=uploaded_by,
-            processing_status=initial_status,
-            malware_scan_status=scan_status,
-            malware_scan_detail=scan_detail,
-            review_required=(scan_status == MalwareScanStatus.QUARANTINED),
-            created_at=now,
-            updated_at=now,
-        )
-        saved = self.data_loader.save_document(metadata, storage_key=validated.storage_key)
-
-        self._log_activity(
-            shipment_id=shipment_id,
-            actor_id=uploaded_by,
-            action=ActivityAction.DOCUMENT_UPLOADED,
-            description=(
-                f"Uploaded document '{saved.original_filename}' ({saved.document_id}, "
-                f"status='{saved.processing_status.value}')."
-            ),
-            related_record_id=saved.document_id,
-        )
-
-        self.event_service.publish_event(
-            AgentEventCreateRequest(
+            metadata = DocumentMetadata(
+                document_id=doc_id,
                 shipment_id=shipment_id,
-                event_type=AgentEventType.DOCUMENT_UPLOADED,
-                source_agent=AgentName.DOCUMENT_AGENT,
-                idempotency_key=f"doc:{saved.document_id}:uploaded",
-                payload=AgentEventPayload(
-                    summary=f"Document {saved.document_id} uploaded for shipment {shipment_id}.",
-                    data_source="system",
-                    related_record_id=saved.document_id,
-                    status=saved.processing_status.value,
-                    details={
-                        "document_id": saved.document_id,
-                        "file_format": saved.file_format,
-                        "malware_scan_status": saved.malware_scan_status.value,
-                    },
+                original_filename=validated.safe_original_filename,
+                file_format=validated.file_format,
+                mime_type=validated.canonical_mime_type,
+                file_size=validated.file_size,
+                checksum_sha256=validated.checksum_sha256,
+                upload_timestamp=now,
+                uploaded_by=uploaded_by,
+                processing_status=initial_status,
+                malware_scan_status=scan_status,
+                malware_scan_detail=scan_detail,
+                review_required=(scan_status == MalwareScanStatus.QUARANTINED),
+                created_at=now,
+                updated_at=now,
+            )
+            saved = self.data_loader.save_document(metadata, storage_key=validated.storage_key)
+
+            self._log_activity(
+                shipment_id=shipment_id,
+                actor_id=uploaded_by,
+                action=ActivityAction.DOCUMENT_UPLOADED,
+                description=(
+                    f"Uploaded document '{saved.original_filename}' ({saved.document_id}, "
+                    f"status='{saved.processing_status.value}')."
                 ),
-            ),
-            authenticated_source_agent=AgentName.DOCUMENT_AGENT,
-        )
+                related_record_id=saved.document_id,
+            )
+
+            self.event_service.publish_event(
+                AgentEventCreateRequest(
+                    shipment_id=shipment_id,
+                    event_type=AgentEventType.DOCUMENT_UPLOADED,
+                    source_agent=AgentName.DOCUMENT_AGENT,
+                    idempotency_key=f"doc:{saved.document_id}:uploaded",
+                    payload=AgentEventPayload(
+                        summary=f"Document {saved.document_id} uploaded for shipment {shipment_id}.",
+                        data_source="system",
+                        related_record_id=saved.document_id,
+                        status=saved.processing_status.value,
+                        details={
+                            "document_id": saved.document_id,
+                            "file_format": saved.file_format,
+                            "malware_scan_status": saved.malware_scan_status.value,
+                        },
+                    ),
+                ),
+                authenticated_source_agent=AgentName.DOCUMENT_AGENT,
+            )
+        except Exception:
+            try:
+                self.storage.delete(validated.storage_key)
+            except Exception:
+                pass
+            raise
 
         if auto_process and initial_status != DocumentStatus.QUARANTINED:
             process_res = self.document_agent.process_document(saved.document_id)
@@ -293,6 +300,10 @@ class DocumentService:
             raise DocumentQuarantinedError(
                 f"Document '{document_id}' is quarantined and cannot be reviewed."
             )
+        if doc.processing_status == DocumentStatus.PROCESSING_FAILED:
+            raise DocumentReviewStateError(
+                f"Document '{document_id}' is in 'processing_failed' state and must succeed processing before review."
+            )
 
         try:
             extraction = self.data_loader.get_document_extraction(document_id)
@@ -339,8 +350,12 @@ class DocumentService:
         )
 
         shipment_plan = self.data_loader.get_plan(doc.shipment_id)
+        # Preserve classification uncertainty unless all unconfirmed/low-confidence flags were resolved
+        review_meta = doc
+        if request.overall_approval == "approved" and doc.document_type.value != "OTHER":
+            review_meta = doc.model_copy(update={"review_required": False})
         validation = self.validator.validate(
-            metadata=doc.model_copy(update={"review_required": False}),
+            metadata=review_meta,
             extraction=saved_extraction,
             shipment_plan=shipment_plan,
         )
@@ -350,7 +365,11 @@ class DocumentService:
             validation = validation.model_copy(
                 update={"passed": False, "validation_status": DocumentValidationStatus.FAILED}
             )
-        elif request.overall_approval == "approved" and validation.passed:
+        elif (
+            request.overall_approval == "approved"
+            and validation.passed
+            and doc.document_type.value != "OTHER"
+        ):
             final_doc_status = DocumentStatus.VALIDATION_PASSED
             validation = validation.model_copy(
                 update={

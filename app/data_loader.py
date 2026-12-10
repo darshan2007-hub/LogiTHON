@@ -6,10 +6,12 @@ PostgreSQL backends via SQLAlchemy 2.0 for production deployment.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 import threading
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Type, TypeVar
@@ -49,20 +51,29 @@ from app.schemas import (
     BlockerStatusHistoryEntry,
     CollaborationRecord,
     CollaborationStatus,
+    CoordinationPhase,
+    CoordinatorProcessedEventRecord,
     DeliveryStatus,
     DocumentExtractionResult,
     DocumentMetadata,
     DocumentReviewHistoryRecord,
+    DocumentStatus,
     DocumentStorageLink,
     DocumentValidationResult,
     EventDelivery,
     EventDeliveryStatus,
     LogisticsPlanResponse,
+    NotificationRecord,
+    OutboxStatus,
     PartnerRecord,
     PortRecord,
     RouteRecord,
+    ShipmentCoordinationState,
     ShipmentDocumentRequirementsRecord,
     ShipmentTaskRecord,
+    ShipmentUpdate,
+    UpdateCategory,
+    WorkflowEventOutboxRecord,
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -313,6 +324,80 @@ class BlockerORM(Base):
     resolved_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class ShipmentUpdateORM(Base):
+    __tablename__ = "shipment_updates"
+
+    update_id = Column(String(64), primary_key=True, index=True)
+    shipment_id = Column(String(64), nullable=False, index=True)
+    event_id = Column(String(64), nullable=False, index=True)
+    update_category = Column(String(32), nullable=False, index=True)
+    severity = Column(String(32), nullable=False, index=True)
+    idempotency_key = Column(String(160), unique=True, nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class NotificationORM(Base):
+    __tablename__ = "notifications"
+
+    notification_id = Column(String(64), primary_key=True, index=True)
+    update_id = Column(String(64), ForeignKey("shipment_updates.update_id"), nullable=False, index=True)
+    shipment_id = Column(String(64), nullable=False, index=True)
+    event_id = Column(String(64), nullable=False, index=True)
+    recipient_user_id = Column(String(128), nullable=True, index=True)
+    recipient_role = Column(String(64), nullable=False, index=True)
+    channel = Column(String(32), nullable=False, index=True)
+    status = Column(String(32), nullable=False, index=True)
+    is_read = Column(Boolean, nullable=False, default=False, index=True)
+    idempotency_key = Column(String(192), unique=True, nullable=False, index=True)
+    version = Column(Integer, nullable=False, default=1)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class ShipmentCoordinationORM(Base):
+    __tablename__ = "shipment_coordination_states"
+
+    shipment_id = Column(String(64), primary_key=True, index=True)
+    coordination_phase = Column(String(64), nullable=False, index=True)
+    version = Column(Integer, nullable=False, default=1)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class CoordinatorProcessedEventORM(Base):
+    __tablename__ = "coordinator_processed_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "shipment_id",
+            "consumer_idempotency_key",
+            name="uq_coord_shipment_consumer_key",
+        ),
+    )
+
+    record_id = Column(String(64), primary_key=True, index=True)
+    shipment_id = Column(String(64), nullable=False, index=True)
+    event_id = Column(String(64), nullable=False, index=True)
+    consumer_idempotency_key = Column(String(128), nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class WorkflowOutboxORM(Base):
+    __tablename__ = "workflow_event_outbox"
+
+    outbox_id = Column(String(64), primary_key=True, index=True)
+    shipment_id = Column(String(64), nullable=False, index=True)
+    idempotency_key = Column(String(128), unique=True, nullable=False, index=True)
+    status = Column(String(32), nullable=False, index=True)
+    attempt_count = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
 class LogisticsDataLoader:
     """Unified repository for ports, routes, partners, plans, collaborations, activities, tasks, and events.
 
@@ -359,6 +444,11 @@ class LogisticsDataLoader:
         self._document_requirements_store: Dict[str, ShipmentDocumentRequirementsRecord] = {}
         self._document_reviews_store: Dict[str, DocumentReviewHistoryRecord] = {}
         self._blockers_store: Dict[str, BlockerRecord] = {}
+        self._updates_store: Dict[str, ShipmentUpdate] = {}
+        self._notifications_store: Dict[str, NotificationRecord] = {}
+        self._coordination_states_store: Dict[str, ShipmentCoordinationState] = {}
+        self._coordinator_processed_store: Dict[str, CoordinatorProcessedEventRecord] = {}
+        self._outbox_store: Dict[str, WorkflowEventOutboxRecord] = {}
 
         self._engine: Optional[Engine] = None
         self._session_factory: Optional[sessionmaker[Session]] = None
@@ -436,31 +526,220 @@ class LogisticsDataLoader:
                     os.unlink(tmp_name)
                 raise
 
+    def _write_text_atomic(self, path: Path, text_body: str, *, prefix: str) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.state_dir),
+            prefix=prefix,
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text_body)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    def _write_bytes_atomic(self, path: Path, raw_bytes: bytes, *, prefix: str) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.state_dir),
+            prefix=prefix,
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    def _journal_file(self) -> Path:
+        return self.state_dir / "_tx_journal.json"
+
+    def _recover_json_journal_locked(self, *, reload_stores: bool = False) -> int:
+        """Idempotently replay and finalize any interrupted multi-store JSON journal."""
+        if self.backend != "json":
+            return 0
+        journal_path = self._journal_file()
+        if not journal_path.exists():
+            return 0
+        try:
+            raw = json.loads(journal_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise DataLoaderError(
+                f"Corrupted JSON transaction journal in {journal_path}: {exc}"
+            ) from exc
+
+        if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+            raise DataLoaderError(f"Malformed JSON transaction journal structure in {journal_path}.")
+
+        entries = raw["entries"]
+        validated_entries: List[Tuple[str, str]] = []
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise DataLoaderError(f"Malformed journal entry #{idx} in {journal_path}.")
+            name = entry.get("name")
+            text_body = entry.get("text")
+            expected_sha = entry.get("sha256")
+            if (
+                not isinstance(name, str)
+                or not name
+                or "/" in name
+                or "\\" in name
+                or ".." in name
+                or not isinstance(text_body, str)
+                or not isinstance(expected_sha, str)
+            ):
+                raise DataLoaderError(f"Invalid journal metadata at entry #{idx} in {journal_path}.")
+            actual_sha = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
+            if actual_sha != expected_sha:
+                raise DataLoaderError(
+                    f"Checksum mismatch during journal recovery for store '{name}'."
+                )
+            validated_entries.append((name, text_body))
+
+        for name, text_body in validated_entries:
+            self._write_text_atomic(self._state_file(name), text_body, prefix=f"{name}.rec.")
+
+        if journal_path.exists():
+            journal_path.unlink()
+
+        if reload_stores and validated_entries:
+            self._reload_json_stores_locked()
+
+        return len(validated_entries)
+
+    def recover_json_journal(self) -> int:
+        """Recover any interrupted coordinated JSON transaction idempotently."""
+        if self.backend != "json":
+            return 0
+        with self._json_lock:
+            return self._recover_json_journal_locked(reload_stores=True)
+
+    def _write_state_maps_atomic(
+        self,
+        store_updates: Sequence[Tuple[str, Dict[str, Any], Dict[str, Any]]],
+    ) -> None:
+        """Crash-recoverable coordinated multi-store JSON persistence using a durable WAL journal."""
+        if not store_updates:
+            return
+        with self._json_lock:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            prepared: List[Tuple[str, Dict[str, Any], Dict[str, Any], str, str, Optional[bytes]]] = []
+            journal_entries: List[Dict[str, str]] = []
+
+            for name, store_ref, next_map in store_updates:
+                path = self._state_file(name)
+                prev_bytes = path.read_bytes() if path.exists() else None
+                serialized_text = json.dumps(
+                    {k: v.model_dump(mode="json") for k, v in next_map.items()},
+                    indent=2,
+                )
+                sha_hex = hashlib.sha256(serialized_text.encode("utf-8")).hexdigest()
+                prepared.append(
+                    (name, store_ref, dict(store_ref), serialized_text, sha_hex, prev_bytes)
+                )
+                journal_entries.append(
+                    {"name": name, "sha256": sha_hex, "text": serialized_text}
+                )
+
+            # Stage 1: Persist durable intent-to-commit WAL journal atomically before mutating targets
+            journal_payload = json.dumps(
+                {
+                    "tx_id": f"TX-{uuid.uuid4().hex[:12].upper()}",
+                    "state": "prepared",
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "entries": journal_entries,
+                },
+                indent=2,
+            )
+            journal_path = self._journal_file()
+            self._write_text_atomic(journal_path, journal_payload, prefix="_tx_journal.")
+
+            # Stage 2: Apply each target store replacement atomically; rollback on ordinary Exception,
+            # or leave journal intact for startup redo recovery on abrupt process termination.
+            written_names: List[Tuple[str, Optional[bytes], Dict[str, Any], Dict[str, Any]]] = []
+            try:
+                for name, store_ref, prev_mem, text_body, _sha_hex, prev_bytes in prepared:
+                    path = self._state_file(name)
+                    self._write_text_atomic(path, text_body, prefix=f"{name}.")
+                    written_names.append((name, prev_bytes, store_ref, prev_mem))
+
+                for _name, store_ref, next_map in store_updates:
+                    store_ref.clear()
+                    store_ref.update(next_map)
+
+                if journal_path.exists():
+                    journal_path.unlink()
+            except Exception:
+                for name, prev_bytes, store_ref, prev_mem in reversed(written_names):
+                    store_ref.clear()
+                    store_ref.update(prev_mem)
+                    path = self._state_file(name)
+                    if prev_bytes is None:
+                        if path.exists():
+                            path.unlink()
+                    else:
+                        try:
+                            self._write_bytes_atomic(path, prev_bytes, prefix=f"{name}.rb.")
+                        except Exception:
+                            pass
+                if journal_path.exists():
+                    try:
+                        journal_path.unlink()
+                    except Exception:
+                        pass
+                raise
+
+    def _reload_json_stores_locked(self) -> None:
+        self._plans_store = self._read_state_map("plans", LogisticsPlanResponse)
+        self._collaborations_store = self._read_state_map("collaborations", CollaborationRecord)
+        self._activities_store = self._read_state_map("activities", ActivityLogRecord)
+        self._tasks_store = self._read_state_map("tasks", ShipmentTaskRecord)
+        self._events_store = self._read_state_map("events", AgentEvent)
+        self._deliveries_store = self._read_state_map("event_deliveries", EventDelivery)
+        self._documents_store = self._read_state_map("documents", DocumentMetadata)
+        self._document_storage_links_store = self._read_state_map(
+            "document_storage_links", DocumentStorageLink
+        )
+        self._document_extractions_store = self._read_state_map(
+            "document_extractions", DocumentExtractionResult
+        )
+        self._document_validations_store = self._read_state_map(
+            "document_validations", DocumentValidationResult
+        )
+        self._document_requirements_store = self._read_state_map(
+            "document_requirements", ShipmentDocumentRequirementsRecord
+        )
+        self._document_reviews_store = self._read_state_map(
+            "document_reviews", DocumentReviewHistoryRecord
+        )
+        self._blockers_store = self._read_state_map("blockers", BlockerRecord)
+        self._updates_store = self._read_state_map("updates", ShipmentUpdate)
+        self._notifications_store = self._read_state_map("notifications", NotificationRecord)
+        self._coordination_states_store = self._read_state_map(
+            "coordination_states", ShipmentCoordinationState
+        )
+        self._coordinator_processed_store = self._read_state_map(
+            "coordinator_processed_events", CoordinatorProcessedEventRecord
+        )
+        self._outbox_store = self._read_state_map(
+            "workflow_outbox", WorkflowEventOutboxRecord
+        )
+
     def _load_json_state(self) -> None:
         with self._json_lock:
-            self._plans_store = self._read_state_map("plans", LogisticsPlanResponse)
-            self._collaborations_store = self._read_state_map("collaborations", CollaborationRecord)
-            self._activities_store = self._read_state_map("activities", ActivityLogRecord)
-            self._tasks_store = self._read_state_map("tasks", ShipmentTaskRecord)
-            self._events_store = self._read_state_map("events", AgentEvent)
-            self._deliveries_store = self._read_state_map("event_deliveries", EventDelivery)
-            self._documents_store = self._read_state_map("documents", DocumentMetadata)
-            self._document_storage_links_store = self._read_state_map(
-                "document_storage_links", DocumentStorageLink
-            )
-            self._document_extractions_store = self._read_state_map(
-                "document_extractions", DocumentExtractionResult
-            )
-            self._document_validations_store = self._read_state_map(
-                "document_validations", DocumentValidationResult
-            )
-            self._document_requirements_store = self._read_state_map(
-                "document_requirements", ShipmentDocumentRequirementsRecord
-            )
-            self._document_reviews_store = self._read_state_map(
-                "document_reviews", DocumentReviewHistoryRecord
-            )
-            self._blockers_store = self._read_state_map("blockers", BlockerRecord)
+            self._recover_json_journal_locked(reload_stores=False)
+            self._reload_json_stores_locked()
 
     def clear_cache(self) -> None:
         """Clear in-memory master-data caches so fresh records are loaded on next access."""
@@ -642,39 +921,47 @@ class LogisticsDataLoader:
     def save_plan(self, plan: LogisticsPlanResponse) -> LogisticsPlanResponse:
         """Persist or update a generated logistics plan keyed by shipment_id."""
         if self.backend == "json":
-            self._plans_store[plan.shipment_id] = plan
-            self._write_state_map("plans", self._plans_store)
-            return plan
+            with self._json_lock:
+                self._plans_store[plan.shipment_id] = plan
+                self._write_state_map("plans", self._plans_store)
+                return plan
 
         assert self._session_factory is not None
-        try:
-            with self._session_factory() as session:
-                existing = session.get(LogisticsPlanORM, plan.shipment_id)
-                payload = plan.model_dump(mode="json")
-                if existing is None:
-                    session.add(
-                        LogisticsPlanORM(
-                            shipment_id=plan.shipment_id,
-                            exporter_id=plan.exporter_id,
-                            planning_status=plan.planning_status.value,
-                            payload=payload,
-                            generated_at=plan.generated_at,
+        for _attempt in range(3):
+            try:
+                with self._session_factory() as session:
+                    existing = session.get(LogisticsPlanORM, plan.shipment_id)
+                    payload = plan.model_dump(mode="json")
+                    if existing is None:
+                        session.add(
+                            LogisticsPlanORM(
+                                shipment_id=plan.shipment_id,
+                                exporter_id=plan.exporter_id,
+                                planning_status=plan.planning_status.value,
+                                payload=payload,
+                                generated_at=plan.generated_at,
+                            )
                         )
-                    )
-                else:
-                    existing.exporter_id = plan.exporter_id
-                    existing.planning_status = plan.planning_status.value
-                    existing.payload = payload
-                    existing.generated_at = plan.generated_at
-                session.commit()
-                return plan
-        except SQLAlchemyError as exc:
-            raise DataLoaderError(f"Failed to save logistics plan '{plan.shipment_id}': {exc}") from exc
+                    else:
+                        existing.exporter_id = plan.exporter_id
+                        existing.planning_status = plan.planning_status.value
+                        existing.payload = payload
+                        existing.generated_at = plan.generated_at
+                    try:
+                        session.commit()
+                        return plan
+                    except IntegrityError:
+                        session.rollback()
+                        continue
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(f"Failed to save logistics plan '{plan.shipment_id}': {exc}") from exc
+        raise ConcurrentUpdateError(f"Concurrent conflict while saving plan '{plan.shipment_id}'.")
 
     def get_plan(self, shipment_id: str) -> Optional[LogisticsPlanResponse]:
         """Retrieve a previously generated logistics plan by shipment_id."""
         if self.backend == "json":
-            return self._plans_store.get(shipment_id)
+            with self._json_lock:
+                return self._plans_store.get(shipment_id)
 
         assert self._session_factory is not None
         try:
@@ -689,9 +976,10 @@ class LogisticsDataLoader:
     def save_collaboration(self, record: CollaborationRecord) -> CollaborationRecord:
         """Persist a collaboration invitation or update."""
         if self.backend == "json":
-            self._collaborations_store[record.collaboration_id] = record
-            self._write_state_map("collaborations", self._collaborations_store)
-            return record
+            with self._json_lock:
+                self._collaborations_store[record.collaboration_id] = record
+                self._write_state_map("collaborations", self._collaborations_store)
+                return record
 
         assert self._session_factory is not None
         try:
@@ -725,10 +1013,11 @@ class LogisticsDataLoader:
     def get_collaboration(self, collaboration_id: str) -> CollaborationRecord:
         """Retrieve a collaboration record or raise RecordNotFoundError."""
         if self.backend == "json":
-            record = self._collaborations_store.get(collaboration_id)
-            if record is None:
-                raise RecordNotFoundError(f"Collaboration not found: {collaboration_id}")
-            return record
+            with self._json_lock:
+                record = self._collaborations_store.get(collaboration_id)
+                if record is None:
+                    raise RecordNotFoundError(f"Collaboration not found: {collaboration_id}")
+                return record
 
         assert self._session_factory is not None
         try:
@@ -745,10 +1034,11 @@ class LogisticsDataLoader:
     def list_collaborations(self, shipment_id: Optional[str] = None) -> List[CollaborationRecord]:
         """List collaboration records, optionally filtered by shipment_id."""
         if self.backend == "json":
-            records = list(self._collaborations_store.values())
-            if shipment_id is not None:
-                records = [r for r in records if r.shipment_id == shipment_id]
-            return records
+            with self._json_lock:
+                records = list(self._collaborations_store.values())
+                if shipment_id is not None:
+                    records = [r for r in records if r.shipment_id == shipment_id]
+                return records
 
         assert self._session_factory is not None
         try:
@@ -766,6 +1056,7 @@ class LogisticsDataLoader:
         collaboration_id: str,
         status: CollaborationStatus,
         partner_note: Optional[str] = None,
+        partner_user_id: Optional[str] = None,
     ) -> CollaborationRecord:
         """Update status (e.g., accepted/rejected) of an existing collaboration invitation."""
         record = self.get_collaboration(collaboration_id)
@@ -779,6 +1070,9 @@ class LogisticsDataLoader:
             update={
                 "status": status,
                 "partner_note": partner_note if partner_note is not None else record.partner_note,
+                "partner_user_id": (
+                    partner_user_id if partner_user_id is not None else record.partner_user_id
+                ),
                 "updated_at": now,
                 "responded_at": responded_at,
             }
@@ -788,9 +1082,10 @@ class LogisticsDataLoader:
     def save_activity(self, record: ActivityLogRecord) -> ActivityLogRecord:
         """Persist an immutable activity log event."""
         if self.backend == "json":
-            self._activities_store[record.activity_id] = record
-            self._write_state_map("activities", self._activities_store)
-            return record
+            with self._json_lock:
+                self._activities_store[record.activity_id] = record
+                self._write_state_map("activities", self._activities_store)
+                return record
 
         assert self._session_factory is not None
         try:
@@ -818,11 +1113,12 @@ class LogisticsDataLoader:
     def list_activities(self, shipment_id: Optional[str] = None) -> List[ActivityLogRecord]:
         """List chronological activity history, optionally filtered by shipment_id."""
         if self.backend == "json":
-            records = list(self._activities_store.values())
-            if shipment_id is not None:
-                records = [r for r in records if r.shipment_id == shipment_id]
-            records.sort(key=lambda r: r.timestamp)
-            return records
+            with self._json_lock:
+                records = list(self._activities_store.values())
+                if shipment_id is not None:
+                    records = [r for r in records if r.shipment_id == shipment_id]
+                records.sort(key=lambda r: (r.timestamp, r.activity_id))
+                return records
 
         assert self._session_factory is not None
         try:
@@ -932,10 +1228,11 @@ class LogisticsDataLoader:
     def get_task(self, task_id: str) -> ShipmentTaskRecord:
         """Retrieve a shipment task by task_id or raise RecordNotFoundError."""
         if self.backend == "json":
-            task = self._tasks_store.get(task_id)
-            if task is None:
-                raise RecordNotFoundError(f"Task not found: {task_id}")
-            return task
+            with self._json_lock:
+                task = self._tasks_store.get(task_id)
+                if task is None:
+                    raise RecordNotFoundError(f"Task not found: {task_id}")
+                return task
 
         assert self._session_factory is not None
         try:
@@ -950,11 +1247,12 @@ class LogisticsDataLoader:
     def list_tasks(self, shipment_id: Optional[str] = None) -> List[ShipmentTaskRecord]:
         """List shipment tasks, optionally filtered by shipment_id."""
         if self.backend == "json":
-            records = list(self._tasks_store.values())
-            if shipment_id is not None:
-                records = [r for r in records if r.shipment_id == shipment_id]
-            records.sort(key=lambda r: r.created_at)
-            return records
+            with self._json_lock:
+                records = list(self._tasks_store.values())
+                if shipment_id is not None:
+                    records = [r for r in records if r.shipment_id == shipment_id]
+                records.sort(key=lambda r: r.created_at)
+                return records
 
         assert self._session_factory is not None
         try:
@@ -970,14 +1268,15 @@ class LogisticsDataLoader:
     def save_event(self, event: AgentEvent) -> AgentEvent:
         """Persist a new structured AgentEvent without overwriting existing events."""
         if self.backend == "json":
-            if event.event_id in self._events_store:
-                raise DataLoaderError(f"Duplicate event_id '{event.event_id}'.")
-            for existing in self._events_store.values():
-                if existing.idempotency_key == event.idempotency_key:
-                    raise DataLoaderError(f"Duplicate idempotency_key '{event.idempotency_key}'.")
-            self._events_store[event.event_id] = event
-            self._write_state_map("events", self._events_store)
-            return event
+            with self._json_lock:
+                if event.event_id in self._events_store:
+                    raise DataLoaderError(f"Duplicate event_id '{event.event_id}'.")
+                for existing in self._events_store.values():
+                    if existing.idempotency_key == event.idempotency_key:
+                        raise DataLoaderError(f"Duplicate idempotency_key '{event.idempotency_key}'.")
+                self._events_store[event.event_id] = event
+                self._write_state_map("events", self._events_store)
+                return event
 
         assert self._session_factory is not None
         try:
@@ -1014,11 +1313,12 @@ class LogisticsDataLoader:
     def update_event(self, event: AgentEvent) -> AgentEvent:
         """Update delivery status and processing metadata on an existing AgentEvent."""
         if self.backend == "json":
-            if event.event_id not in self._events_store:
-                raise RecordNotFoundError(f"Event not found: {event.event_id}")
-            self._events_store[event.event_id] = event
-            self._write_state_map("events", self._events_store)
-            return event
+            with self._json_lock:
+                if event.event_id not in self._events_store:
+                    raise RecordNotFoundError(f"Event not found: {event.event_id}")
+                self._events_store[event.event_id] = event
+                self._write_state_map("events", self._events_store)
+                return event
 
         assert self._session_factory is not None
         try:
@@ -1037,10 +1337,11 @@ class LogisticsDataLoader:
     def get_event(self, event_id: str) -> AgentEvent:
         """Retrieve a stored AgentEvent by event_id or raise RecordNotFoundError."""
         if self.backend == "json":
-            event = self._events_store.get(event_id)
-            if event is None:
-                raise RecordNotFoundError(f"Event not found: {event_id}")
-            return event
+            with self._json_lock:
+                event = self._events_store.get(event_id)
+                if event is None:
+                    raise RecordNotFoundError(f"Event not found: {event_id}")
+                return event
 
         assert self._session_factory is not None
         try:
@@ -1055,10 +1356,11 @@ class LogisticsDataLoader:
     def get_event_by_idempotency_key(self, idempotency_key: str) -> Optional[AgentEvent]:
         """Lookup an existing event by idempotency_key, or return None."""
         if self.backend == "json":
-            for event in self._events_store.values():
-                if event.idempotency_key == idempotency_key:
-                    return event
-            return None
+            with self._json_lock:
+                for event in self._events_store.values():
+                    if event.idempotency_key == idempotency_key:
+                        return event
+                return None
 
         assert self._session_factory is not None
         try:
@@ -1083,15 +1385,16 @@ class LogisticsDataLoader:
     ) -> List[AgentEvent]:
         """List stored events chronologically with optional filters."""
         if self.backend == "json":
-            records = list(self._events_store.values())
-            if shipment_id is not None:
-                records = [e for e in records if e.shipment_id == shipment_id]
-            if event_type is not None:
-                records = [e for e in records if e.event_type == event_type]
-            if delivery_status is not None:
-                records = [e for e in records if e.delivery_status == delivery_status]
-            records.sort(key=lambda e: (e.timestamp, e.event_id))
-            return records
+            with self._json_lock:
+                records = list(self._events_store.values())
+                if shipment_id is not None:
+                    records = [e for e in records if e.shipment_id == shipment_id]
+                if event_type is not None:
+                    records = [e for e in records if e.event_type == event_type]
+                if delivery_status is not None:
+                    records = [e for e in records if e.delivery_status == delivery_status]
+                records.sort(key=lambda e: (e.timestamp, e.event_id))
+                return records
 
         assert self._session_factory is not None
         try:
@@ -1120,21 +1423,22 @@ class LogisticsDataLoader:
     ) -> List[AgentEvent]:
         """List events targeted to agent_name and (optionally) broadcast events."""
         if self.backend == "json":
-            records = list(self._events_store.values())
-            if include_broadcast:
-                records = [
-                    e
-                    for e in records
-                    if e.target_agent == agent_name or e.target_agent is None
-                ]
-            else:
-                records = [e for e in records if e.target_agent == agent_name]
-            if shipment_id is not None:
-                records = [e for e in records if e.shipment_id == shipment_id]
-            if delivery_status is not None:
-                records = [e for e in records if e.delivery_status == delivery_status]
-            records.sort(key=lambda e: (e.timestamp, e.event_id))
-            return records
+            with self._json_lock:
+                records = list(self._events_store.values())
+                if include_broadcast:
+                    records = [
+                        e
+                        for e in records
+                        if e.target_agent == agent_name or e.target_agent is None
+                    ]
+                else:
+                    records = [e for e in records if e.target_agent == agent_name]
+                if shipment_id is not None:
+                    records = [e for e in records if e.shipment_id == shipment_id]
+                if delivery_status is not None:
+                    records = [e for e in records if e.delivery_status == delivery_status]
+                records.sort(key=lambda e: (e.timestamp, e.event_id))
+                return records
 
         assert self._session_factory is not None
         try:
@@ -1352,25 +1656,39 @@ class LogisticsDataLoader:
                     if existing_row is not None:
                         saved.append(EventDelivery(**existing_row.payload))
                         continue
-                    session.add(
-                        EventDeliveryORM(
-                            delivery_id=delivery.delivery_id,
-                            event_id=delivery.event_id,
-                            shipment_id=delivery.shipment_id,
-                            recipient_agent=delivery.recipient_agent.value,
-                            consumer_idempotency_key=delivery.consumer_idempotency_key,
-                            delivery_status=delivery.delivery_status.value,
-                            attempt_count=delivery.attempt_count,
-                            max_attempts=delivery.max_attempts,
-                            lease_expires_at=delivery.lease_expires_at,
-                            next_retry_at=delivery.next_retry_at,
-                            version=delivery.version,
-                            payload=delivery.model_dump(mode="json"),
-                            created_at=delivery.created_at,
-                            updated_at=delivery.updated_at,
+                    try:
+                        session.add(
+                            EventDeliveryORM(
+                                delivery_id=delivery.delivery_id,
+                                event_id=delivery.event_id,
+                                shipment_id=delivery.shipment_id,
+                                recipient_agent=delivery.recipient_agent.value,
+                                consumer_idempotency_key=delivery.consumer_idempotency_key,
+                                delivery_status=delivery.delivery_status.value,
+                                attempt_count=delivery.attempt_count,
+                                max_attempts=delivery.max_attempts,
+                                lease_expires_at=delivery.lease_expires_at,
+                                next_retry_at=delivery.next_retry_at,
+                                version=delivery.version,
+                                payload=delivery.model_dump(mode="json"),
+                                created_at=delivery.created_at,
+                                updated_at=delivery.updated_at,
+                            )
                         )
-                    )
-                    saved.append(delivery)
+                        session.flush()
+                        saved.append(delivery)
+                    except IntegrityError:
+                        session.rollback()
+                        winner = session.scalars(
+                            select(EventDeliveryORM).where(
+                                EventDeliveryORM.consumer_idempotency_key
+                                == delivery.consumer_idempotency_key
+                            )
+                        ).first()
+                        if winner is not None:
+                            saved.append(EventDelivery(**winner.payload))
+                        else:
+                            raise
                 session.commit()
                 return saved
         except SQLAlchemyError as exc:
@@ -1423,16 +1741,20 @@ class LogisticsDataLoader:
         self,
         agent_name: AgentName,
         *,
+        shipment_id: Optional[str] = None,
         delivery_status: Optional[DeliveryStatus] = None,
         pending_only: bool = False,
         now: Optional[datetime] = None,
     ) -> List[EventDelivery]:
-        """List deliveries assigned to agent_name, optionally filtering to claimable deliveries."""
+        """List deliveries assigned to agent_name, optionally filtering by shipment and claimability."""
         current_time = self._to_utc(now or datetime.now(timezone.utc))
         if self.backend == "json":
             with self._json_lock:
                 items = [
-                    d for d in self._deliveries_store.values() if d.recipient_agent == agent_name
+                    d
+                    for d in self._deliveries_store.values()
+                    if d.recipient_agent == agent_name
+                    and (shipment_id is None or d.shipment_id == shipment_id)
                 ]
         else:
             assert self._session_factory is not None
@@ -1446,6 +1768,8 @@ class LogisticsDataLoader:
                             EventDeliveryORM.delivery_id.asc(),
                         )
                     )
+                    if shipment_id is not None:
+                        stmt = stmt.where(EventDeliveryORM.shipment_id == shipment_id)
                     if delivery_status is not None:
                         stmt = stmt.where(
                             EventDeliveryORM.delivery_status == delivery_status.value
@@ -1836,10 +2160,133 @@ class LogisticsDataLoader:
         except SQLAlchemyError as exc:
             raise DataLoaderError(f"Failed to list documents for '{shipment_id}': {exc}") from exc
 
+    def list_documents_by_status(
+        self,
+        processing_status: DocumentStatus,
+        *,
+        shipment_id: Optional[str] = None,
+    ) -> List[DocumentMetadata]:
+        """List DocumentMetadata records matching processing_status, optionally scoped to shipment_id."""
+        if self.backend == "json":
+            with self._json_lock:
+                docs = [
+                    d
+                    for d in self._documents_store.values()
+                    if d.processing_status == processing_status
+                    and (shipment_id is None or d.shipment_id == shipment_id)
+                ]
+                docs.sort(key=lambda d: (d.created_at, d.document_id))
+                return docs
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                stmt = (
+                    select(DocumentMetadataORM)
+                    .where(DocumentMetadataORM.processing_status == processing_status.value)
+                    .order_by(
+                        DocumentMetadataORM.created_at.asc(),
+                        DocumentMetadataORM.document_id.asc(),
+                    )
+                )
+                if shipment_id is not None:
+                    stmt = stmt.where(DocumentMetadataORM.shipment_id == shipment_id)
+                rows = session.scalars(stmt).all()
+                return [DocumentMetadata(**row.payload) for row in rows]
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to list documents with status '{processing_status.value}': {exc}"
+            ) from exc
+
+    def claim_document_for_processing(
+        self,
+        document_id: str,
+        *,
+        force_reprocess: bool = False,
+        now: Optional[datetime] = None,
+    ) -> Tuple[DocumentMetadata, bool]:
+        """Atomically claim a document for processing (UPLOADED/PROCESSING_FAILED -> PROCESSING)."""
+        current_time = self._to_utc(now or datetime.now(timezone.utc))
+        eligible = (
+            {
+                DocumentStatus.UPLOADED.value,
+                DocumentStatus.PROCESSING_FAILED.value,
+                DocumentStatus.VALIDATION_PASSED.value,
+                DocumentStatus.NEEDS_REVIEW.value,
+                DocumentStatus.VALIDATION_FAILED.value,
+                DocumentStatus.REJECTED.value,
+            }
+            if force_reprocess
+            else {DocumentStatus.UPLOADED.value, DocumentStatus.PROCESSING_FAILED.value}
+        )
+
+        if self.backend == "json":
+            with self._json_lock:
+                doc = self._documents_store.get(document_id)
+                if doc is None:
+                    raise RecordNotFoundError(f"Document not found: {document_id}")
+                if doc.processing_status.value not in eligible:
+                    return doc, False
+                claimed = doc.model_copy(
+                    update={
+                        "processing_status": DocumentStatus.PROCESSING,
+                        "processing_attempts": doc.processing_attempts + 1,
+                        "last_error": None,
+                        "updated_at": current_time,
+                    }
+                )
+                self._documents_store[document_id] = claimed
+                self._write_state_map("documents", self._documents_store)
+                return claimed, True
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(DocumentMetadataORM, document_id)
+                if row is None:
+                    raise RecordNotFoundError(f"Document not found: {document_id}")
+                doc = DocumentMetadata(**row.payload)
+                if doc.processing_status.value not in eligible:
+                    return doc, False
+                claimed = doc.model_copy(
+                    update={
+                        "processing_status": DocumentStatus.PROCESSING,
+                        "processing_attempts": doc.processing_attempts + 1,
+                        "last_error": None,
+                        "updated_at": current_time,
+                    }
+                )
+                res = session.execute(
+                    update(DocumentMetadataORM)
+                    .where(
+                        DocumentMetadataORM.document_id == document_id,
+                        DocumentMetadataORM.processing_status == doc.processing_status.value,
+                    )
+                    .values(
+                        processing_status=claimed.processing_status.value,
+                        payload=claimed.model_dump(mode="json"),
+                        updated_at=claimed.updated_at,
+                    )
+                )
+                if res.rowcount != 1:
+                    session.rollback()
+                    refreshed = session.get(DocumentMetadataORM, document_id)
+                    if refreshed is not None:
+                        return DocumentMetadata(**refreshed.payload), False
+                    raise RecordNotFoundError(f"Document not found: {document_id}")
+                session.commit()
+                return claimed, True
+        except RecordNotFoundError:
+            raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to claim document '{document_id}' for processing: {exc}"
+            ) from exc
+
     def save_document_extraction(
         self, extraction: DocumentExtractionResult
     ) -> DocumentExtractionResult:
-        """Persist or update extracted document fields."""
+        """Persist or update extracted document fields safely under concurrency."""
         if self.backend == "json":
             with self._json_lock:
                 self._document_extractions_store[extraction.document_id] = extraction
@@ -1847,28 +2294,36 @@ class LogisticsDataLoader:
                 return extraction
 
         assert self._session_factory is not None
-        try:
-            with self._session_factory() as session:
-                existing = session.get(DocumentExtractionORM, extraction.document_id)
-                payload = extraction.model_dump(mode="json")
-                if existing is None:
-                    session.add(
-                        DocumentExtractionORM(
-                            document_id=extraction.document_id,
-                            shipment_id=extraction.shipment_id,
-                            payload=payload,
-                            extracted_at=extraction.extracted_at,
+        for _attempt in range(3):
+            try:
+                with self._session_factory() as session:
+                    existing = session.get(DocumentExtractionORM, extraction.document_id)
+                    payload = extraction.model_dump(mode="json")
+                    if existing is None:
+                        session.add(
+                            DocumentExtractionORM(
+                                document_id=extraction.document_id,
+                                shipment_id=extraction.shipment_id,
+                                payload=payload,
+                                extracted_at=extraction.extracted_at,
+                            )
                         )
-                    )
-                else:
-                    existing.payload = payload
-                    existing.extracted_at = extraction.extracted_at
-                session.commit()
-                return extraction
-        except SQLAlchemyError as exc:
-            raise DataLoaderError(
-                f"Failed to save extraction for '{extraction.document_id}': {exc}"
-            ) from exc
+                    else:
+                        existing.payload = payload
+                        existing.extracted_at = extraction.extracted_at
+                    try:
+                        session.commit()
+                        return extraction
+                    except IntegrityError:
+                        session.rollback()
+                        continue
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(
+                    f"Failed to save extraction for '{extraction.document_id}': {exc}"
+                ) from exc
+        raise ConcurrentUpdateError(
+            f"Concurrent update conflict saving extraction for '{extraction.document_id}'."
+        )
 
     def get_document_extraction(self, document_id: str) -> DocumentExtractionResult:
         """Retrieve extraction result for document_id or raise RecordNotFoundError."""
@@ -1900,7 +2355,7 @@ class LogisticsDataLoader:
     def save_document_validation(
         self, validation: DocumentValidationResult
     ) -> DocumentValidationResult:
-        """Persist or update document validation results."""
+        """Persist or update document validation results safely under concurrency."""
         if self.backend == "json":
             with self._json_lock:
                 self._document_validations_store[validation.document_id] = validation
@@ -1908,30 +2363,38 @@ class LogisticsDataLoader:
                 return validation
 
         assert self._session_factory is not None
-        try:
-            with self._session_factory() as session:
-                existing = session.get(DocumentValidationORM, validation.document_id)
-                payload = validation.model_dump(mode="json")
-                if existing is None:
-                    session.add(
-                        DocumentValidationORM(
-                            document_id=validation.document_id,
-                            shipment_id=validation.shipment_id,
-                            passed=validation.passed,
-                            payload=payload,
-                            validated_at=validation.validated_at,
+        for _attempt in range(3):
+            try:
+                with self._session_factory() as session:
+                    existing = session.get(DocumentValidationORM, validation.document_id)
+                    payload = validation.model_dump(mode="json")
+                    if existing is None:
+                        session.add(
+                            DocumentValidationORM(
+                                document_id=validation.document_id,
+                                shipment_id=validation.shipment_id,
+                                passed=validation.passed,
+                                payload=payload,
+                                validated_at=validation.validated_at,
+                            )
                         )
-                    )
-                else:
-                    existing.passed = validation.passed
-                    existing.payload = payload
-                    existing.validated_at = validation.validated_at
-                session.commit()
-                return validation
-        except SQLAlchemyError as exc:
-            raise DataLoaderError(
-                f"Failed to save validation for '{validation.document_id}': {exc}"
-            ) from exc
+                    else:
+                        existing.passed = validation.passed
+                        existing.payload = payload
+                        existing.validated_at = validation.validated_at
+                    try:
+                        session.commit()
+                        return validation
+                    except IntegrityError:
+                        session.rollback()
+                        continue
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(
+                    f"Failed to save validation for '{validation.document_id}': {exc}"
+                ) from exc
+        raise ConcurrentUpdateError(
+            f"Concurrent update conflict saving validation for '{validation.document_id}'."
+        )
 
     def get_document_validation(self, document_id: str) -> DocumentValidationResult:
         """Retrieve validation result for document_id or raise RecordNotFoundError."""
@@ -2324,3 +2787,1052 @@ class LogisticsDataLoader:
                 return [BlockerRecord(**row.payload) for row in rows]
         except SQLAlchemyError as exc:
             raise DataLoaderError(f"Failed to list blockers: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Stage 9.1: Update Agent & Notification Persistence Methods
+    # ------------------------------------------------------------------
+
+    def save_update_idempotent(
+        self, update_record: ShipmentUpdate
+    ) -> Tuple[ShipmentUpdate, bool]:
+        """Persist a ShipmentUpdate or return the existing record matching idempotency_key."""
+        if self.backend == "json":
+            with self._json_lock:
+                for existing in self._updates_store.values():
+                    if existing.idempotency_key == update_record.idempotency_key:
+                        return existing, False
+                self._updates_store[update_record.update_id] = update_record
+                self._write_state_map("updates", self._updates_store)
+                return update_record, True
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                existing_row = session.scalars(
+                    select(ShipmentUpdateORM).where(
+                        ShipmentUpdateORM.idempotency_key == update_record.idempotency_key
+                    )
+                ).first()
+                if existing_row is not None:
+                    return ShipmentUpdate(**existing_row.payload), False
+                try:
+                    session.add(
+                        ShipmentUpdateORM(
+                            update_id=update_record.update_id,
+                            shipment_id=update_record.shipment_id,
+                            event_id=update_record.event_id,
+                            update_category=update_record.update_category.value,
+                            severity=update_record.severity.value,
+                            idempotency_key=update_record.idempotency_key,
+                            payload=update_record.model_dump(mode="json"),
+                            created_at=update_record.created_at,
+                        )
+                    )
+                    session.commit()
+                    return update_record, True
+                except IntegrityError:
+                    session.rollback()
+                    winner = session.scalars(
+                        select(ShipmentUpdateORM).where(
+                            ShipmentUpdateORM.idempotency_key == update_record.idempotency_key
+                        )
+                    ).first()
+                    if winner is not None:
+                        return ShipmentUpdate(**winner.payload), False
+                    raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to save shipment update '{update_record.update_id}': {exc}"
+            ) from exc
+
+    def get_update(self, update_id: str) -> ShipmentUpdate:
+        """Retrieve a ShipmentUpdate by update_id or raise RecordNotFoundError."""
+        if self.backend == "json":
+            with self._json_lock:
+                rec = self._updates_store.get(update_id)
+                if rec is None:
+                    raise RecordNotFoundError(f"Shipment update not found: {update_id}")
+                return rec
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(ShipmentUpdateORM, update_id)
+                if row is None:
+                    raise RecordNotFoundError(f"Shipment update not found: {update_id}")
+                return ShipmentUpdate(**row.payload)
+        except RecordNotFoundError:
+            raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(f"Failed to retrieve update '{update_id}': {exc}") from exc
+
+    def list_updates(
+        self,
+        shipment_id: str,
+        *,
+        category: Optional[UpdateCategory] = None,
+    ) -> List[ShipmentUpdate]:
+        """List chronological ShipmentUpdates for shipment_id."""
+        if self.backend == "json":
+            with self._json_lock:
+                items = [
+                    u for u in self._updates_store.values() if u.shipment_id == shipment_id
+                ]
+                if category is not None:
+                    items = [u for u in items if u.update_category == category]
+                items.sort(key=lambda u: u.created_at, reverse=True)
+                return items
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                stmt = (
+                    select(ShipmentUpdateORM)
+                    .where(ShipmentUpdateORM.shipment_id == shipment_id)
+                    .order_by(ShipmentUpdateORM.created_at.desc())
+                )
+                if category is not None:
+                    stmt = stmt.where(ShipmentUpdateORM.update_category == category.value)
+                rows = session.scalars(stmt).all()
+                return [ShipmentUpdate(**row.payload) for row in rows]
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(f"Failed to list updates for '{shipment_id}': {exc}") from exc
+
+    def save_notification_idempotent(
+        self, notification: NotificationRecord
+    ) -> Tuple[NotificationRecord, bool]:
+        """Persist a NotificationRecord or return existing one matching idempotency_key."""
+        if self.backend == "json":
+            with self._json_lock:
+                for existing in self._notifications_store.values():
+                    if existing.idempotency_key == notification.idempotency_key:
+                        return existing, False
+                self._notifications_store[notification.notification_id] = notification
+                self._write_state_map("notifications", self._notifications_store)
+                return notification, True
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                existing_row = session.scalars(
+                    select(NotificationORM).where(
+                        NotificationORM.idempotency_key == notification.idempotency_key
+                    )
+                ).first()
+                if existing_row is not None:
+                    return NotificationRecord(**existing_row.payload), False
+                try:
+                    session.add(
+                        NotificationORM(
+                            notification_id=notification.notification_id,
+                            update_id=notification.update_id,
+                            shipment_id=notification.shipment_id,
+                            event_id=notification.event_id,
+                            recipient_user_id=notification.recipient_user_id,
+                            recipient_role=notification.recipient_role.value,
+                            channel=notification.channel.value,
+                            status=notification.status.value,
+                            is_read=notification.is_read,
+                            idempotency_key=notification.idempotency_key,
+                            version=1,
+                            payload=notification.model_dump(mode="json"),
+                            created_at=notification.created_at,
+                            updated_at=notification.updated_at,
+                        )
+                    )
+                    session.commit()
+                    return notification, True
+                except IntegrityError:
+                    session.rollback()
+                    winner = session.scalars(
+                        select(NotificationORM).where(
+                            NotificationORM.idempotency_key == notification.idempotency_key
+                        )
+                    ).first()
+                    if winner is not None:
+                        return NotificationRecord(**winner.payload), False
+                    raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to save notification '{notification.notification_id}': {exc}"
+            ) from exc
+
+    def update_notification(self, notification: NotificationRecord) -> NotificationRecord:
+        """Persist state changes (read status, delivery status) on an existing NotificationRecord."""
+        if self.backend == "json":
+            with self._json_lock:
+                if notification.notification_id not in self._notifications_store:
+                    raise RecordNotFoundError(
+                        f"Notification not found: {notification.notification_id}"
+                    )
+                self._notifications_store[notification.notification_id] = notification
+                self._write_state_map("notifications", self._notifications_store)
+                return notification
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(NotificationORM, notification.notification_id)
+                if row is None:
+                    raise RecordNotFoundError(
+                        f"Notification not found: {notification.notification_id}"
+                    )
+                stmt = (
+                    update(NotificationORM)
+                    .where(
+                        NotificationORM.notification_id == row.notification_id,
+                        NotificationORM.version == row.version,
+                    )
+                    .values(
+                        status=notification.status.value,
+                        is_read=notification.is_read,
+                        version=row.version + 1,
+                        payload=notification.model_dump(mode="json"),
+                        updated_at=notification.updated_at,
+                    )
+                )
+                res = session.execute(stmt)
+                if res.rowcount != 1:
+                    session.rollback()
+                    raise ConcurrentUpdateError(
+                        f"Concurrent update on notification '{notification.notification_id}'."
+                    )
+                session.commit()
+                return notification
+        except (RecordNotFoundError, ConcurrentUpdateError):
+            raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to update notification '{notification.notification_id}': {exc}"
+            ) from exc
+
+    def get_notification(self, notification_id: str) -> NotificationRecord:
+        """Retrieve a NotificationRecord by notification_id or raise RecordNotFoundError."""
+        if self.backend == "json":
+            with self._json_lock:
+                rec = self._notifications_store.get(notification_id)
+                if rec is None:
+                    raise RecordNotFoundError(f"Notification not found: {notification_id}")
+                return rec
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(NotificationORM, notification_id)
+                if row is None:
+                    raise RecordNotFoundError(f"Notification not found: {notification_id}")
+                return NotificationRecord(**row.payload)
+        except RecordNotFoundError:
+            raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to retrieve notification '{notification_id}': {exc}"
+            ) from exc
+
+    def list_notifications(
+        self,
+        shipment_id: str,
+        *,
+        recipient_user_id: Optional[str] = None,
+        unread_only: bool = False,
+    ) -> List[NotificationRecord]:
+        """List NotificationRecords for shipment_id with optional recipient and unread filters."""
+        if self.backend == "json":
+            with self._json_lock:
+                items = [
+                    n for n in self._notifications_store.values() if n.shipment_id == shipment_id
+                ]
+                if recipient_user_id is not None:
+                    items = [n for n in items if n.recipient_user_id == recipient_user_id]
+                if unread_only:
+                    items = [n for n in items if not n.is_read]
+                items.sort(key=lambda n: n.created_at, reverse=True)
+                return items
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                stmt = (
+                    select(NotificationORM)
+                    .where(NotificationORM.shipment_id == shipment_id)
+                    .order_by(NotificationORM.created_at.desc())
+                )
+                if recipient_user_id is not None:
+                    stmt = stmt.where(NotificationORM.recipient_user_id == recipient_user_id)
+                if unread_only:
+                    stmt = stmt.where(NotificationORM.is_read.is_(False))
+                rows = session.scalars(stmt).all()
+                return [NotificationRecord(**row.payload) for row in rows]
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to list notifications for '{shipment_id}': {exc}"
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # Stage 9.3a: Coordination state, atomic event dedup, & outbox store
+    # ------------------------------------------------------------------
+
+    def get_coordination_state(self, shipment_id: str) -> Optional[ShipmentCoordinationState]:
+        """Retrieve ShipmentCoordinationState for shipment_id, or None if uninitialized."""
+        if self.backend == "json":
+            with self._json_lock:
+                return self._coordination_states_store.get(shipment_id)
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(ShipmentCoordinationORM, shipment_id)
+                if row is None:
+                    return None
+                return ShipmentCoordinationState(**row.payload)
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to retrieve coordination state for '{shipment_id}': {exc}"
+            ) from exc
+
+    def list_processed_coordinator_events(
+        self, shipment_id: str
+    ) -> List[CoordinatorProcessedEventRecord]:
+        """List persisted CoordinatorProcessedEventRecord items for shipment_id."""
+        if self.backend == "json":
+            with self._json_lock:
+                items = [
+                    r
+                    for r in self._coordinator_processed_store.values()
+                    if r.shipment_id == shipment_id
+                ]
+                items.sort(key=lambda r: r.created_at)
+                return items
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                stmt = (
+                    select(CoordinatorProcessedEventORM)
+                    .where(CoordinatorProcessedEventORM.shipment_id == shipment_id)
+                    .order_by(CoordinatorProcessedEventORM.created_at.asc())
+                )
+                rows = session.scalars(stmt).all()
+                return [CoordinatorProcessedEventRecord(**row.payload) for row in rows]
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to list coordinator processed events for '{shipment_id}': {exc}"
+            ) from exc
+
+    def apply_coordination_event_atomic(
+        self,
+        *,
+        processed_event: CoordinatorProcessedEventRecord,
+        state_builder: Callable[[Optional[ShipmentCoordinationState]], ShipmentCoordinationState],
+    ) -> Tuple[ShipmentCoordinationState, bool]:
+        """Atomically record CoordinatorProcessedEventRecord and update ShipmentCoordinationState.
+
+        Returns `(state, applied_new)` where `applied_new=False` indicates `(shipment_id,
+        consumer_idempotency_key)` was already committed (safe at-least-once no-op).
+        """
+        if self.backend == "json":
+            dedup_key = f"{processed_event.shipment_id}:{processed_event.consumer_idempotency_key}"
+            with self._json_lock:
+                for rec in self._coordinator_processed_store.values():
+                    if (
+                        rec.shipment_id == processed_event.shipment_id
+                        and rec.consumer_idempotency_key == processed_event.consumer_idempotency_key
+                    ):
+                        existing_state = self._coordination_states_store.get(
+                            processed_event.shipment_id
+                        )
+                        if existing_state is None:
+                            existing_state = state_builder(None)
+                        return existing_state, False
+
+                current = self._coordination_states_store.get(processed_event.shipment_id)
+                built = state_builder(current)
+                next_version = (current.version + 1) if current is not None else 1
+                next_state = built.model_copy(
+                    update={
+                        "shipment_id": processed_event.shipment_id,
+                        "version": next_version,
+                    }
+                )
+                next_states = dict(self._coordination_states_store)
+                next_states[processed_event.shipment_id] = next_state
+                next_processed = dict(self._coordinator_processed_store)
+                next_processed[dedup_key] = processed_event
+                self._write_state_maps_atomic(
+                    [
+                        ("coordination_states", self._coordination_states_store, next_states),
+                        (
+                            "coordinator_processed_events",
+                            self._coordinator_processed_store,
+                            next_processed,
+                        ),
+                    ]
+                )
+                return next_state, True
+
+        assert self._session_factory is not None
+        for _attempt in range(8):
+            try:
+                with self._session_factory() as session:
+                    dup = session.scalars(
+                        select(CoordinatorProcessedEventORM).where(
+                            CoordinatorProcessedEventORM.shipment_id
+                            == processed_event.shipment_id,
+                            CoordinatorProcessedEventORM.consumer_idempotency_key
+                            == processed_event.consumer_idempotency_key,
+                        )
+                    ).first()
+                    if dup is not None:
+                        existing_row = session.get(
+                            ShipmentCoordinationORM, processed_event.shipment_id
+                        )
+                        existing_state = (
+                            ShipmentCoordinationState(**existing_row.payload)
+                            if existing_row is not None
+                            else state_builder(None)
+                        )
+                        return existing_state, False
+
+                    row = session.get(ShipmentCoordinationORM, processed_event.shipment_id)
+                    current = ShipmentCoordinationState(**row.payload) if row is not None else None
+                    built = state_builder(current)
+                    next_version = (current.version + 1) if current is not None else 1
+                    next_state = built.model_copy(
+                        update={
+                            "shipment_id": processed_event.shipment_id,
+                            "version": next_version,
+                        }
+                    )
+
+                    try:
+                        session.add(
+                            CoordinatorProcessedEventORM(
+                                record_id=processed_event.record_id,
+                                shipment_id=processed_event.shipment_id,
+                                event_id=processed_event.event_id,
+                                consumer_idempotency_key=processed_event.consumer_idempotency_key,
+                                payload=processed_event.model_dump(mode="json"),
+                                created_at=processed_event.created_at,
+                            )
+                        )
+
+                        if row is None:
+                            session.add(
+                                ShipmentCoordinationORM(
+                                    shipment_id=next_state.shipment_id,
+                                    coordination_phase=next_state.coordination_phase.value,
+                                    version=next_state.version,
+                                    payload=next_state.model_dump(mode="json"),
+                                    created_at=next_state.created_at,
+                                    updated_at=next_state.updated_at,
+                                )
+                            )
+                        else:
+                            stmt = (
+                                update(ShipmentCoordinationORM)
+                                .where(
+                                    ShipmentCoordinationORM.shipment_id == next_state.shipment_id,
+                                    ShipmentCoordinationORM.version == current.version,
+                                )
+                                .values(
+                                    coordination_phase=next_state.coordination_phase.value,
+                                    version=next_state.version,
+                                    payload=next_state.model_dump(mode="json"),
+                                    updated_at=next_state.updated_at,
+                                )
+                            )
+                            res = session.execute(stmt)
+                            if res.rowcount != 1:
+                                session.rollback()
+                                continue
+
+                        session.commit()
+                        return next_state, True
+                    except IntegrityError:
+                        session.rollback()
+                        winner = session.scalars(
+                            select(CoordinatorProcessedEventORM).where(
+                                CoordinatorProcessedEventORM.shipment_id
+                                == processed_event.shipment_id,
+                                CoordinatorProcessedEventORM.consumer_idempotency_key
+                                == processed_event.consumer_idempotency_key,
+                            )
+                        ).first()
+                        if winner is not None:
+                            existing_row = session.get(
+                                ShipmentCoordinationORM, processed_event.shipment_id
+                            )
+                            existing_state = (
+                                ShipmentCoordinationState(**existing_row.payload)
+                                if existing_row is not None
+                                else state_builder(None)
+                            )
+                            return existing_state, False
+                        # Lost initial ShipmentCoordinationORM PK race; retry against committed row
+                        continue
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(
+                    f"Failed atomic coordination event update for '{processed_event.shipment_id}': {exc}"
+                ) from exc
+
+        raise ConcurrentUpdateError(
+            f"Concurrent update conflict on coordination state for '{processed_event.shipment_id}'."
+        )
+
+    def save_coordination_state_atomic(
+        self,
+        shipment_id: str,
+        state_builder: Callable[[Optional[ShipmentCoordinationState]], ShipmentCoordinationState],
+    ) -> ShipmentCoordinationState:
+        """Atomically initialize or update ShipmentCoordinationState using optimistic version control."""
+        if self.backend == "json":
+            with self._json_lock:
+                current = self._coordination_states_store.get(shipment_id)
+                built = state_builder(current)
+                next_version = (current.version + 1) if current is not None else 1
+                next_state = built.model_copy(
+                    update={"shipment_id": shipment_id, "version": next_version}
+                )
+                self._coordination_states_store[shipment_id] = next_state
+                self._write_state_map("coordination_states", self._coordination_states_store)
+                return next_state
+
+        assert self._session_factory is not None
+        for _attempt in range(5):
+            try:
+                with self._session_factory() as session:
+                    row = session.get(ShipmentCoordinationORM, shipment_id)
+                    current = ShipmentCoordinationState(**row.payload) if row is not None else None
+                    built = state_builder(current)
+                    next_version = (current.version + 1) if current is not None else 1
+                    next_state = built.model_copy(
+                        update={"shipment_id": shipment_id, "version": next_version}
+                    )
+                    if row is None:
+                        try:
+                            session.add(
+                                ShipmentCoordinationORM(
+                                    shipment_id=next_state.shipment_id,
+                                    coordination_phase=next_state.coordination_phase.value,
+                                    version=next_state.version,
+                                    payload=next_state.model_dump(mode="json"),
+                                    created_at=next_state.created_at,
+                                    updated_at=next_state.updated_at,
+                                )
+                            )
+                            session.commit()
+                            return next_state
+                        except IntegrityError:
+                            session.rollback()
+                            continue
+                    stmt = (
+                        update(ShipmentCoordinationORM)
+                        .where(
+                            ShipmentCoordinationORM.shipment_id == shipment_id,
+                            ShipmentCoordinationORM.version == current.version,
+                        )
+                        .values(
+                            coordination_phase=next_state.coordination_phase.value,
+                            version=next_state.version,
+                            payload=next_state.model_dump(mode="json"),
+                            updated_at=next_state.updated_at,
+                        )
+                    )
+                    res = session.execute(stmt)
+                    if res.rowcount != 1:
+                        session.rollback()
+                        continue
+                    session.commit()
+                    return next_state
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(
+                    f"Failed to save coordination state for '{shipment_id}': {exc}"
+                ) from exc
+
+        raise ConcurrentUpdateError(
+            f"Concurrent update conflict saving coordination state for '{shipment_id}'."
+        )
+
+    @staticmethod
+    def _add_outbox_if_missing_sql(
+        session: Session, outbox: WorkflowEventOutboxRecord
+    ) -> WorkflowEventOutboxRecord:
+        existing = session.scalars(
+            select(WorkflowOutboxORM).where(
+                WorkflowOutboxORM.idempotency_key == outbox.idempotency_key
+            )
+        ).first()
+        if existing is not None:
+            return WorkflowEventOutboxRecord(**existing.payload)
+        session.add(
+            WorkflowOutboxORM(
+                outbox_id=outbox.outbox_id,
+                shipment_id=outbox.shipment_id,
+                idempotency_key=outbox.idempotency_key,
+                status=outbox.status.value,
+                attempt_count=outbox.attempt_count,
+                payload=outbox.model_dump(mode="json"),
+                created_at=outbox.created_at,
+                updated_at=outbox.updated_at,
+            )
+        )
+        return outbox
+
+    def save_plan_with_outbox(
+        self,
+        plan: LogisticsPlanResponse,
+        *,
+        activity: Optional[ActivityLogRecord] = None,
+        outbox_record: Optional[WorkflowEventOutboxRecord] = None,
+        outbox_records: Optional[Sequence[WorkflowEventOutboxRecord]] = None,
+    ) -> LogisticsPlanResponse:
+        """Persist LogisticsPlanResponse together with optional activity and outbox records atomically."""
+        all_outbox: List[WorkflowEventOutboxRecord] = []
+        if outbox_record is not None:
+            all_outbox.append(outbox_record)
+        if outbox_records:
+            all_outbox.extend(outbox_records)
+
+        if self.backend == "json":
+            with self._json_lock:
+                updates: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+                next_plans = dict(self._plans_store)
+                next_plans[plan.shipment_id] = plan
+                updates.append(("plans", self._plans_store, next_plans))
+                if activity is not None:
+                    next_acts = dict(self._activities_store)
+                    next_acts[activity.activity_id] = activity
+                    updates.append(("activities", self._activities_store, next_acts))
+                if all_outbox:
+                    next_outbox = dict(self._outbox_store)
+                    added_any = False
+                    for obx in all_outbox:
+                        if not any(
+                            o.idempotency_key == obx.idempotency_key
+                            for o in next_outbox.values()
+                        ):
+                            next_outbox[obx.outbox_id] = obx
+                            added_any = True
+                    if added_any:
+                        updates.append(("workflow_outbox", self._outbox_store, next_outbox))
+                self._write_state_maps_atomic(updates)
+                return plan
+
+        assert self._session_factory is not None
+        for _attempt in range(5):
+            try:
+                with self._session_factory() as session:
+                    try:
+                        with session.no_autoflush:
+                            existing = session.get(LogisticsPlanORM, plan.shipment_id)
+                            payload = plan.model_dump(mode="json")
+                            if existing is None:
+                                session.add(
+                                    LogisticsPlanORM(
+                                        shipment_id=plan.shipment_id,
+                                        exporter_id=plan.exporter_id,
+                                        planning_status=plan.planning_status.value,
+                                        payload=payload,
+                                        generated_at=plan.generated_at,
+                                    )
+                                )
+                            else:
+                                existing.exporter_id = plan.exporter_id
+                                existing.planning_status = plan.planning_status.value
+                                existing.payload = payload
+                                existing.generated_at = plan.generated_at
+                            if activity is not None and session.get(ActivityLogORM, activity.activity_id) is None:
+                                session.add(
+                                    ActivityLogORM(
+                                        activity_id=activity.activity_id,
+                                        shipment_id=activity.shipment_id,
+                                        actor_id=activity.actor_id,
+                                        action=activity.action.value,
+                                        related_record_id=activity.related_record_id,
+                                        payload=activity.model_dump(mode="json"),
+                                        timestamp=activity.timestamp,
+                                    )
+                                )
+                            for obx in all_outbox:
+                                self._add_outbox_if_missing_sql(session, obx)
+                        session.commit()
+                        return plan
+                    except IntegrityError:
+                        session.rollback()
+                        continue
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(
+                    f"Failed atomic save for plan '{plan.shipment_id}': {exc}"
+                ) from exc
+        raise ConcurrentUpdateError(
+            f"Concurrent conflict while atomically saving plan '{plan.shipment_id}'."
+        )
+
+    def save_collaboration_with_outbox(
+        self,
+        record: CollaborationRecord,
+        *,
+        activity: Optional[ActivityLogRecord] = None,
+        outbox_record: Optional[WorkflowEventOutboxRecord] = None,
+    ) -> CollaborationRecord:
+        """Persist CollaborationRecord alongside optional activity and outbox record atomically."""
+        if self.backend == "json":
+            with self._json_lock:
+                updates: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+                next_colls = dict(self._collaborations_store)
+                next_colls[record.collaboration_id] = record
+                updates.append(("collaborations", self._collaborations_store, next_colls))
+                if activity is not None:
+                    next_acts = dict(self._activities_store)
+                    next_acts[activity.activity_id] = activity
+                    updates.append(("activities", self._activities_store, next_acts))
+                if outbox_record is not None:
+                    if not any(
+                        o.idempotency_key == outbox_record.idempotency_key
+                        for o in self._outbox_store.values()
+                    ):
+                        next_outbox = dict(self._outbox_store)
+                        next_outbox[outbox_record.outbox_id] = outbox_record
+                        updates.append(("workflow_outbox", self._outbox_store, next_outbox))
+                self._write_state_maps_atomic(updates)
+                return record
+
+        assert self._session_factory is not None
+        for _attempt in range(5):
+            try:
+                with self._session_factory() as session:
+                    try:
+                        with session.no_autoflush:
+                            existing = session.get(CollaborationORM, record.collaboration_id)
+                            payload = record.model_dump(mode="json")
+                            if existing is None:
+                                session.add(
+                                    CollaborationORM(
+                                        collaboration_id=record.collaboration_id,
+                                        shipment_id=record.shipment_id,
+                                        exporter_id=record.exporter_id,
+                                        partner_id=record.partner_id,
+                                        status=record.status.value,
+                                        payload=payload,
+                                        created_at=record.created_at,
+                                        updated_at=record.updated_at,
+                                    )
+                                )
+                            else:
+                                existing.status = record.status.value
+                                existing.payload = payload
+                                existing.updated_at = record.updated_at
+                            if activity is not None and session.get(ActivityLogORM, activity.activity_id) is None:
+                                session.add(
+                                    ActivityLogORM(
+                                        activity_id=activity.activity_id,
+                                        shipment_id=activity.shipment_id,
+                                        actor_id=activity.actor_id,
+                                        action=activity.action.value,
+                                        related_record_id=activity.related_record_id,
+                                        payload=activity.model_dump(mode="json"),
+                                        timestamp=activity.timestamp,
+                                    )
+                                )
+                            if outbox_record is not None:
+                                self._add_outbox_if_missing_sql(session, outbox_record)
+                        session.commit()
+                        return record
+                    except IntegrityError:
+                        session.rollback()
+                        continue
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(
+                    f"Failed atomic save for collaboration '{record.collaboration_id}': {exc}"
+                ) from exc
+        raise ConcurrentUpdateError(
+            f"Concurrent conflict while atomically saving collaboration '{record.collaboration_id}'."
+        )
+
+    def save_task_idempotent_with_outbox(
+        self,
+        task: ShipmentTaskRecord,
+        *,
+        activity: Optional[ActivityLogRecord] = None,
+        outbox_record: Optional[WorkflowEventOutboxRecord] = None,
+    ) -> Tuple[ShipmentTaskRecord, bool]:
+        """Atomically persist idempotent task, activity, and optional outbox record."""
+        if not task.idempotency_key and outbox_record is None and activity is None:
+            return self.save_task(task), True
+
+        if self.backend == "json":
+            with self._json_lock:
+                if task.idempotency_key:
+                    for existing in self._tasks_store.values():
+                        if (
+                            existing.shipment_id == task.shipment_id
+                            and existing.idempotency_key == task.idempotency_key
+                        ):
+                            return existing, False
+                updates: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+                next_tasks = dict(self._tasks_store)
+                next_tasks[task.task_id] = task
+                updates.append(("tasks", self._tasks_store, next_tasks))
+                if activity is not None:
+                    next_acts = dict(self._activities_store)
+                    next_acts[activity.activity_id] = activity
+                    updates.append(("activities", self._activities_store, next_acts))
+                if outbox_record is not None:
+                    if not any(
+                        o.idempotency_key == outbox_record.idempotency_key
+                        for o in self._outbox_store.values()
+                    ):
+                        next_outbox = dict(self._outbox_store)
+                        next_outbox[outbox_record.outbox_id] = outbox_record
+                        updates.append(("workflow_outbox", self._outbox_store, next_outbox))
+                self._write_state_maps_atomic(updates)
+                return task, True
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                try:
+                    with session.no_autoflush:
+                        if task.idempotency_key:
+                            row = session.scalars(
+                                select(ShipmentTaskORM).where(
+                                    ShipmentTaskORM.shipment_id == task.shipment_id,
+                                    ShipmentTaskORM.idempotency_key == task.idempotency_key,
+                                )
+                            ).first()
+                            if row is not None:
+                                return ShipmentTaskRecord(**row.payload), False
+                        session.add(
+                            ShipmentTaskORM(
+                                task_id=task.task_id,
+                                shipment_id=task.shipment_id,
+                                status=task.status.value,
+                                assigned_to=task.assigned_to,
+                                idempotency_key=task.idempotency_key,
+                                payload=task.model_dump(mode="json"),
+                                created_at=task.created_at,
+                                updated_at=task.updated_at,
+                            )
+                        )
+
+                        if activity is not None and session.get(ActivityLogORM, activity.activity_id) is None:
+                            session.add(
+                                ActivityLogORM(
+                                    activity_id=activity.activity_id,
+                                    shipment_id=activity.shipment_id,
+                                    actor_id=activity.actor_id,
+                                    action=activity.action.value,
+                                    related_record_id=activity.related_record_id,
+                                    payload=activity.model_dump(mode="json"),
+                                    timestamp=activity.timestamp,
+                                )
+                            )
+                        if outbox_record is not None:
+                            self._add_outbox_if_missing_sql(session, outbox_record)
+                    session.commit()
+                    return task, True
+                except IntegrityError:
+                    session.rollback()
+                    if task.idempotency_key:
+                        winner = session.scalars(
+                            select(ShipmentTaskORM).where(
+                                ShipmentTaskORM.shipment_id == task.shipment_id,
+                                ShipmentTaskORM.idempotency_key == task.idempotency_key,
+                            )
+                        ).first()
+                        if winner is not None:
+                            return ShipmentTaskRecord(**winner.payload), False
+                    raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed atomic task save with outbox '{task.task_id}': {exc}"
+            ) from exc
+
+    def save_task_with_outbox(
+        self,
+        task: ShipmentTaskRecord,
+        *,
+        activity: Optional[ActivityLogRecord] = None,
+        outbox_record: Optional[WorkflowEventOutboxRecord] = None,
+    ) -> ShipmentTaskRecord:
+        """Atomically update an existing ShipmentTaskRecord alongside optional activity and outbox."""
+        if self.backend == "json":
+            with self._json_lock:
+                updates: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+                next_tasks = dict(self._tasks_store)
+                next_tasks[task.task_id] = task
+                updates.append(("tasks", self._tasks_store, next_tasks))
+                if activity is not None:
+                    next_acts = dict(self._activities_store)
+                    next_acts[activity.activity_id] = activity
+                    updates.append(("activities", self._activities_store, next_acts))
+                if outbox_record is not None:
+                    if not any(
+                        o.idempotency_key == outbox_record.idempotency_key
+                        for o in self._outbox_store.values()
+                    ):
+                        next_outbox = dict(self._outbox_store)
+                        next_outbox[outbox_record.outbox_id] = outbox_record
+                        updates.append(("workflow_outbox", self._outbox_store, next_outbox))
+                self._write_state_maps_atomic(updates)
+                return task
+
+        assert self._session_factory is not None
+        for _attempt in range(5):
+            try:
+                with self._session_factory() as session:
+                    try:
+                        with session.no_autoflush:
+                            existing = session.get(ShipmentTaskORM, task.task_id)
+                            payload = task.model_dump(mode="json")
+                            if existing is None:
+                                session.add(
+                                    ShipmentTaskORM(
+                                        task_id=task.task_id,
+                                        shipment_id=task.shipment_id,
+                                        status=task.status.value,
+                                        assigned_to=task.assigned_to,
+                                        idempotency_key=task.idempotency_key,
+                                        payload=payload,
+                                        created_at=task.created_at,
+                                        updated_at=task.updated_at,
+                                    )
+                                )
+                            else:
+                                existing.status = task.status.value
+                                existing.assigned_to = task.assigned_to
+                                existing.idempotency_key = task.idempotency_key
+                                existing.payload = payload
+                                existing.updated_at = task.updated_at
+                            if activity is not None and session.get(ActivityLogORM, activity.activity_id) is None:
+                                session.add(
+                                    ActivityLogORM(
+                                        activity_id=activity.activity_id,
+                                        shipment_id=activity.shipment_id,
+                                        actor_id=activity.actor_id,
+                                        action=activity.action.value,
+                                        related_record_id=activity.related_record_id,
+                                        payload=activity.model_dump(mode="json"),
+                                        timestamp=activity.timestamp,
+                                    )
+                                )
+                            if outbox_record is not None:
+                                self._add_outbox_if_missing_sql(session, outbox_record)
+                        session.commit()
+                        return task
+                    except IntegrityError:
+                        session.rollback()
+                        continue
+            except SQLAlchemyError as exc:
+                raise DataLoaderError(
+                    f"Failed atomic task update with outbox '{task.task_id}': {exc}"
+                ) from exc
+        raise ConcurrentUpdateError(
+            f"Concurrent conflict while atomically updating task '{task.task_id}'."
+        )
+
+    def update_outbox_record(self, record: WorkflowEventOutboxRecord) -> WorkflowEventOutboxRecord:
+        """Persist status transitions monotonically (PUBLISHED is terminal and irreversible)."""
+        if self.backend == "json":
+            with self._json_lock:
+                existing = self._outbox_store.get(record.outbox_id)
+                if existing is None:
+                    raise RecordNotFoundError(f"Outbox record not found: {record.outbox_id}")
+                if existing.status == OutboxStatus.PUBLISHED and record.status != OutboxStatus.PUBLISHED:
+                    return existing
+                self._outbox_store[record.outbox_id] = record
+                self._write_state_map("workflow_outbox", self._outbox_store)
+                return record
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(WorkflowOutboxORM, record.outbox_id)
+                if row is None:
+                    raise RecordNotFoundError(f"Outbox record not found: {record.outbox_id}")
+                if row.status == OutboxStatus.PUBLISHED.value and record.status != OutboxStatus.PUBLISHED:
+                    return WorkflowEventOutboxRecord(**row.payload)
+                stmt = (
+                    update(WorkflowOutboxORM)
+                    .where(
+                        WorkflowOutboxORM.outbox_id == record.outbox_id,
+                        WorkflowOutboxORM.status != OutboxStatus.PUBLISHED.value,
+                    )
+                    .values(
+                        status=record.status.value,
+                        attempt_count=record.attempt_count,
+                        payload=record.model_dump(mode="json"),
+                        updated_at=record.updated_at,
+                    )
+                )
+                res = session.execute(stmt)
+                if res.rowcount != 1:
+                    session.rollback()
+                    refreshed = session.get(WorkflowOutboxORM, record.outbox_id)
+                    if refreshed is not None and refreshed.status == OutboxStatus.PUBLISHED.value:
+                        return WorkflowEventOutboxRecord(**refreshed.payload)
+                    return record
+                session.commit()
+                return record
+        except RecordNotFoundError:
+            raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to update outbox record '{record.outbox_id}': {exc}"
+            ) from exc
+
+    def get_outbox_record(self, outbox_id: str) -> WorkflowEventOutboxRecord:
+        """Retrieve a WorkflowEventOutboxRecord by outbox_id or raise RecordNotFoundError."""
+        if self.backend == "json":
+            with self._json_lock:
+                rec = self._outbox_store.get(outbox_id)
+                if rec is None:
+                    raise RecordNotFoundError(f"Outbox record not found: {outbox_id}")
+                return rec
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(WorkflowOutboxORM, outbox_id)
+                if row is None:
+                    raise RecordNotFoundError(f"Outbox record not found: {outbox_id}")
+                return WorkflowEventOutboxRecord(**row.payload)
+        except RecordNotFoundError:
+            raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to retrieve outbox record '{outbox_id}': {exc}"
+            ) from exc
+
+    def list_outbox_records(
+        self,
+        *,
+        shipment_id: Optional[str] = None,
+        statuses: Optional[Sequence[OutboxStatus]] = None,
+    ) -> List[WorkflowEventOutboxRecord]:
+        """List WorkflowEventOutboxRecord rows filtered optionally by shipment_id and statuses."""
+        allowed = {s.value for s in statuses} if statuses is not None else None
+        if self.backend == "json":
+            with self._json_lock:
+                items = list(self._outbox_store.values())
+                if shipment_id is not None:
+                    items = [o for o in items if o.shipment_id == shipment_id]
+                if allowed is not None:
+                    items = [o for o in items if o.status.value in allowed]
+                items.sort(key=lambda o: o.created_at)
+                return items
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                stmt = select(WorkflowOutboxORM).order_by(WorkflowOutboxORM.created_at.asc())
+                if shipment_id is not None:
+                    stmt = stmt.where(WorkflowOutboxORM.shipment_id == shipment_id)
+                if allowed is not None:
+                    stmt = stmt.where(WorkflowOutboxORM.status.in_(list(allowed)))
+                rows = session.scalars(stmt).all()
+                return [WorkflowEventOutboxRecord(**row.payload) for row in rows]
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to list outbox records: {exc}"
+            ) from exc

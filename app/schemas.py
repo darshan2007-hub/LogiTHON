@@ -523,6 +523,11 @@ class CollaborationInviteRequest(BaseModel):
     shipment_id: str = Field(..., min_length=1)
     partner_id: str = Field(..., min_length=1)
     partner_service_type: PartnerServiceType
+    partner_user_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Optional authenticated user account ID linked to the invited partner organization",
+    )
     invited_by: Optional[str] = Field(
         default=None,
         min_length=1,
@@ -545,7 +550,7 @@ class CollaborationInviteRequest(BaseModel):
     message: Optional[str] = None
     message_to_partner: Optional[str] = None
 
-    @field_validator("shipment_id", "partner_id", "invited_by", "exporter_id", mode="before")
+    @field_validator("shipment_id", "partner_id", "partner_user_id", "invited_by", "exporter_id", mode="before")
     @classmethod
     def strip_invite_ids(cls, value: Optional[str]) -> Optional[str]:
         if isinstance(value, str):
@@ -566,10 +571,15 @@ class CollaborationRespondRequest(BaseModel):
 
     collaboration_id: str = Field(..., min_length=1)
     partner_id: str = Field(..., min_length=1)
+    partner_user_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        description="Authenticated user account ID of the responding collaborator (distinct from partner_id)",
+    )
     response: Literal["accepted", "rejected"]
     response_message: Optional[str] = None
 
-    @field_validator("collaboration_id", "partner_id", mode="before")
+    @field_validator("collaboration_id", "partner_id", "partner_user_id", mode="before")
     @classmethod
     def strip_respond_ids(cls, value: Optional[str]) -> Optional[str]:
         if isinstance(value, str):
@@ -587,6 +597,10 @@ class CollaborationRecord(BaseModel):
     exporter_id: str
     invited_by: Optional[str] = None
     partner_id: str
+    partner_user_id: Optional[str] = Field(
+        default=None,
+        description="Authenticated user account ID for the collaborator (distinct from business partner_id)",
+    )
     partner_name: str
     partner_service_type: PartnerServiceType
     requested_responsibility: str
@@ -640,6 +654,9 @@ class ActivityAction(str, Enum):
     BLOCKER_DISMISSED = "blocker_dismissed"
     BLOCKER_ESCALATED = "blocker_escalated"
     BLOCKER_REOPENED = "blocker_reopened"
+    STAKEHOLDER_UPDATE_CREATED = "stakeholder_update_created"
+    NOTIFICATION_MARKED_READ = "notification_marked_read"
+    COORDINATION_UPDATED = "coordination_updated"
 
 
 class ActivityLogRecord(BaseModel):
@@ -769,13 +786,14 @@ class ShipmentTasksListResponse(BaseModel):
 
 
 class AgentName(str, Enum):
-    """Known agents participating in the multi-agent logistics platform."""
+    """Known agents and platform producers participating in the multi-agent logistics platform."""
 
     LOGISTICS_PLANNING_AGENT = "logistics_planning_agent"
     DOCUMENT_AGENT = "document_agent"
     BLOCKER_AGENT = "blocker_agent"
     UPDATE_AGENT = "update_agent"
     COORDINATOR_AGENT = "coordinator_agent"
+    PLATFORM_SERVICE = "platform_service"
 
 
 class EventDeliveryStatus(str, Enum):
@@ -810,6 +828,7 @@ class AgentEventType(str, Enum):
     PARTNER_ACCEPTED = "PARTNER_ACCEPTED"
     PARTNER_REJECTED = "PARTNER_REJECTED"
     TASK_CREATED = "TASK_CREATED"
+    TASK_UPDATED = "TASK_UPDATED"
     TASK_COMPLETED = "TASK_COMPLETED"
     SHIPMENT_STATUS_CHANGED = "SHIPMENT_STATUS_CHANGED"
     STAKEHOLDER_UPDATE_REQUIRED = "STAKEHOLDER_UPDATE_REQUIRED"
@@ -1616,3 +1635,360 @@ class BlockerAnalysisResponse(BaseModel):
     reopened_blocker_ids: List[str] = Field(default_factory=list)
     updated_blocker_ids: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Stage 9.1: Update Agent & Notification Schemas
+# ---------------------------------------------------------------------------
+
+
+class StakeholderRole(str, Enum):
+    """Supported stakeholder roles targeted by shipment updates and notifications."""
+
+    EXPORTER = "exporter"
+    FREIGHT_FORWARDER = "freight_forwarder"
+    CUSTOMS_BROKER = "customs_broker"
+    ORIGIN_CUSTOMS_BROKER = "origin_customs_broker"
+    DESTINATION_CUSTOMS_BROKER = "destination_customs_broker"
+    SHIPPING_LINE = "shipping_line"
+    TRANSPORTER = "transporter"
+    IMPORTER = "importer"
+
+
+class UpdateCategory(str, Enum):
+    """Logical category of a shipment update derived from domain events."""
+
+    PLANNING = "planning"
+    DOCUMENT = "document"
+    BLOCKER = "blocker"
+    COLLABORATION = "collaboration"
+    TASK = "task"
+    SHIPMENT_STATUS = "shipment_status"
+    UPDATE_REQUEST = "update_request"
+
+
+class UpdateSeverity(str, Enum):
+    """Notification severity / urgency derived deterministically from event semantics."""
+
+    INFO = "info"
+    WARNING = "warning"
+    ACTION_REQUIRED = "action_required"
+    CRITICAL = "critical"
+
+
+class NotificationChannel(str, Enum):
+    """Supported notification delivery channels (external channels are mock-only in Stage 9.1)."""
+
+    IN_APP = "in_app"
+    EMAIL_MOCK = "email_mock"
+    SMS_MOCK = "sms_mock"
+
+
+class NotificationStatus(str, Enum):
+    """Accurate delivery tracking states for prepared vs mock-dispatched notifications."""
+
+    PREPARED = "prepared"
+    QUEUED = "queued"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+class ShipmentUpdate(BaseModel):
+    """Structured stakeholder-facing update derived deterministically from a persisted AgentEvent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    update_id: str
+    shipment_id: str
+    event_id: str
+    event_type: str
+    update_category: UpdateCategory
+    title: str = Field(..., min_length=1, max_length=250)
+    message: str = Field(..., min_length=1, max_length=1200)
+    stakeholder_messages: Dict[str, str] = Field(default_factory=dict)
+    severity: UpdateSeverity
+    stakeholder_roles: List[StakeholderRole] = Field(default_factory=list)
+    source_agent: AgentName = AgentName.UPDATE_AGENT
+    metadata: Dict[str, EventScalarOrList] = Field(default_factory=dict)
+    idempotency_key: str = Field(..., min_length=1, max_length=160)
+    correlation_id: Optional[str] = None
+    generated_by: Literal["deterministic", "llm_assisted"] = "deterministic"
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class NotificationRecord(BaseModel):
+    """Persisted per-recipient, per-channel notification prepared from a ShipmentUpdate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    notification_id: str
+    update_id: str
+    shipment_id: str
+    event_id: str
+    recipient_user_id: Optional[str] = None
+    recipient_role: StakeholderRole
+    channel: NotificationChannel
+    title: str = Field(..., min_length=1, max_length=250)
+    message: str = Field(..., min_length=1, max_length=1200)
+    severity: UpdateSeverity
+    status: NotificationStatus = NotificationStatus.PREPARED
+    is_read: bool = False
+    read_at: Optional[datetime] = None
+    error_detail: Optional[str] = None
+    delivery_note: Optional[str] = None
+    idempotency_key: str = Field(..., min_length=1, max_length=192)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ShipmentUpdateListResponse(BaseModel):
+    """Response returned by GET /api/v1/shipments/{shipment_id}/updates."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str
+    count: int
+    updates: List[ShipmentUpdate] = Field(default_factory=list)
+
+
+class NotificationListResponse(BaseModel):
+    """Response returned by GET /api/v1/shipments/{shipment_id}/notifications."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str
+    count: int
+    notifications: List[NotificationRecord] = Field(default_factory=list)
+
+
+class UpdateProcessingResult(BaseModel):
+    """Outcome of transforming a single AgentEvent into a ShipmentUpdate and notifications."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    update: ShipmentUpdate
+    created_new: bool
+    notifications: List[NotificationRecord] = Field(default_factory=list)
+
+
+class UpdateDeliveryOutcomeItem(BaseModel):
+    """Per-delivery processing outcome returned by internal Update Agent processing endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delivery_id: str
+    event_id: str
+    delivery_status: DeliveryStatus
+    update_id: Optional[str] = None
+    notification_count: int = 0
+    skipped_irrelevant: bool = False
+    error: Optional[str] = None
+
+
+class UpdateDeliveriesProcessResponse(BaseModel):
+    """Summary returned by POST /api/v1/agents/update_agent/deliveries/process."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    processed_count: int
+    failed_count: int
+    skipped_count: int
+    results: List[UpdateDeliveryOutcomeItem] = Field(default_factory=list)
+
+
+class CoordinationPhase(str, Enum):
+    """Internal multi-agent coordination readiness phases (never shipment execution status)."""
+
+    INITIALIZED = "initialized"
+    PLANNING_READY = "planning_ready"
+    AWAITING_ACTION = "awaiting_action"
+    ATTENTION_REQUIRED = "attention_required"
+    COORDINATION_ACTIVE = "coordination_active"
+
+
+class OutboxStatus(str, Enum):
+    """Persistence states for transactional workflow event outbox records."""
+
+    PENDING = "pending"
+    PUBLISHED = "published"
+    PUBLISH_FAILED = "publish_failed"
+
+
+class WorkflowEventOutboxRecord(BaseModel):
+    """Durable transactional outbox record for EMIT_WORKFLOW_EVENTS reliability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outbox_id: str = Field(..., min_length=1, max_length=64)
+    shipment_id: str = Field(..., min_length=1, max_length=64)
+    event_request: AgentEventCreateRequest
+    idempotency_key: str = Field(..., min_length=3, max_length=128)
+    status: OutboxStatus = OutboxStatus.PENDING
+    published_event_id: Optional[str] = None
+    attempt_count: int = Field(default=0, ge=0)
+    last_error: Optional[str] = Field(default=None, max_length=500)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class CoordinatorProcessedEventRecord(BaseModel):
+    """Deduplication record stored atomically alongside ShipmentCoordinationState."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    record_id: str = Field(..., min_length=1, max_length=64)
+    shipment_id: str = Field(..., min_length=1, max_length=64)
+    event_id: str = Field(..., min_length=1, max_length=64)
+    consumer_idempotency_key: str = Field(..., min_length=3, max_length=128)
+    action_taken: Optional[str] = Field(default=None, max_length=128)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ShipmentCoordinationState(BaseModel):
+    """Shipment-level multi-agent coordination snapshot decoupled from shipment execution status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str = Field(..., min_length=1, max_length=64)
+    coordination_phase: CoordinationPhase = CoordinationPhase.INITIALIZED
+    advisory_scope: Literal["agent_coordination_only"] = "agent_coordination_only"
+    disclaimer: str = (
+        "Tracks internal multi-agent coordination readiness only; never confirms "
+        "freight bookings, customs clearance, or physical delivery completion."
+    )
+    last_event_id: Optional[str] = None
+    last_correlation_id: Optional[str] = None
+    last_consumer_idempotency_key: Optional[str] = None
+    processed_event_count: int = Field(default=0, ge=0)
+    open_blocker_count: int = Field(default=0, ge=0)
+    document_issue_count: int = Field(default=0, ge=0)
+    accepted_partner_count: int = Field(default=0, ge=0)
+    open_task_count: int = Field(default=0, ge=0)
+    failed_outbox_count: int = Field(default=0, ge=0)
+    pending_delivery_counts: Dict[str, int] = Field(default_factory=dict)
+    last_error: Optional[str] = Field(default=None, max_length=500)
+    version: int = Field(default=1, ge=1)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ShipmentCoordinationDecision(BaseModel):
+    """Structured routing decision recorded for an event or context evaluated by Coordinator."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str
+    shipment_id: str
+    event_type: str
+    responsible_agent: AgentName = AgentName.COORDINATOR_AGENT
+    action_taken: str
+    priority: Literal["critical", "high", "medium", "low", "info"] = "medium"
+    reason: str = ""
+    evidence: List[str] = Field(default_factory=list)
+    recommended_phase: Optional[CoordinationPhase] = None
+    decision_origin: Literal["deterministic", "llm_explained"] = "deterministic"
+    triggered_steps: List[str] = Field(default_factory=list)
+    skipped_reason: Optional[str] = None
+
+
+class CoordinationPlanEvaluation(BaseModel):
+    """Structured planner output summarizing shipment coordination phase and bounded decisions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: str = Field(..., min_length=1, max_length=64)
+    recommended_phase: CoordinationPhase
+    advisory_scope: Literal["agent_coordination_only"] = "agent_coordination_only"
+    disclaimer: str = (
+        "Tracks internal multi-agent coordination readiness only; never confirms "
+        "freight bookings, customs clearance, or physical delivery completion."
+    )
+    decisions: List[ShipmentCoordinationDecision] = Field(default_factory=list)
+    open_blocker_count: int = Field(default=0, ge=0)
+    critical_blocker_count: int = Field(default=0, ge=0)
+    document_issue_count: int = Field(default=0, ge=0)
+    unprocessed_document_ids: List[str] = Field(default_factory=list)
+    missing_document_types: List[str] = Field(default_factory=list)
+    accepted_partner_count: int = Field(default=0, ge=0)
+    invited_partner_count: int = Field(default=0, ge=0)
+    rejected_partner_count: int = Field(default=0, ge=0)
+    open_task_count: int = Field(default=0, ge=0)
+    overdue_task_count: int = Field(default=0, ge=0)
+    completed_task_count: int = Field(default=0, ge=0)
+    failed_outbox_count: int = Field(default=0, ge=0)
+    has_incomplete_planning_info: bool = False
+    has_conflicting_info: bool = False
+    pending_delivery_counts: Dict[str, int] = Field(default_factory=dict)
+    warnings: List[str] = Field(default_factory=list)
+    evaluated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class CoordinatorDeliveryOutcomeItem(BaseModel):
+    """Per-delivery outcome returned by Coordinator delivery processing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delivery_id: str
+    event_id: str
+    shipment_id: str
+    delivery_status: DeliveryStatus
+    duplicate_ignored: bool = False
+    skipped_self_loop: bool = False
+    skipped_irrelevant: bool = False
+    decision: Optional[ShipmentCoordinationDecision] = None
+    error: Optional[str] = None
+
+
+class CoordinationRunRequest(BaseModel):
+    """Configurable bounded execution options for Coordinator orchestration runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    recover_leases: bool = True
+    cascade: bool = True
+    max_cascade_rounds: int = Field(default=3, ge=1, le=10)
+    max_items_per_step: int = Field(default=50, ge=1, le=200)
+    worker_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("worker_id", mode="before")
+    @classmethod
+    def strip_coord_worker_id(cls, value: Optional[str]) -> Optional[str]:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class UserCoordinationRunRequest(BaseModel):
+    """End-user shipment coordination options (global lease recovery excluded)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    recover_leases: bool = False
+    cascade: bool = True
+    max_cascade_rounds: int = Field(default=3, ge=1, le=10)
+    max_items_per_step: int = Field(default=50, ge=1, le=200)
+
+
+class CoordinatorCycleResponse(BaseModel):
+    """Bounded coordination execution summary including remaining backlog and work indicator."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shipment_id: Optional[str] = None
+    recovered_leases: Optional[LeaseRecoveryResponse] = None
+    rounds_executed: int = Field(default=0, ge=0)
+    max_cascade_rounds: int = Field(default=3, ge=1)
+    coordinator_processed: int = Field(default=0, ge=0)
+    coordinator_skipped: int = Field(default=0, ge=0)
+    coordinator_failed: int = Field(default=0, ge=0)
+    documents_processed: int = Field(default=0, ge=0)
+    blocker_deliveries_processed: int = Field(default=0, ge=0)
+    update_deliveries_processed: int = Field(default=0, ge=0)
+    outbox_retried: int = Field(default=0, ge=0)
+    outbox_published_on_retry: int = Field(default=0, ge=0)
+    outbox_failed: int = Field(default=0, ge=0)
+    remaining_pending_deliveries: Dict[str, int] = Field(default_factory=dict)
+    remaining_unprocessed_documents: int = Field(default=0, ge=0)
+    more_work_available: bool = False
+    decisions: List[ShipmentCoordinationDecision] = Field(default_factory=list)
+    outcomes: List[CoordinatorDeliveryOutcomeItem] = Field(default_factory=list)

@@ -9,7 +9,7 @@ import json
 import os
 import time
 from functools import lru_cache
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Query, Request, Response, UploadFile, status
@@ -17,9 +17,11 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import __version__
+from app.blocker_agent import BlockerAgent
 from app.blocker_service import (
     BlockerService,
     BlockerValidationError,
@@ -33,6 +35,8 @@ from app.collaboration_service import (
     InvalidCollaborationStateError,
     UnauthorizedPartnerActionError,
 )
+from app.coordinator_agent import CoordinationAuthorizationError, CoordinatorAgent
+from app.coordinator_service import CoordinationValidationError, CoordinatorService
 from app.data_loader import (
     ConcurrentUpdateError,
     DataLoaderError,
@@ -79,6 +83,8 @@ from app.schemas import (
     CollaborationRecord,
     CollaborationRespondRequest,
     CollaborationStatus,
+    CoordinationRunRequest,
+    CoordinatorCycleResponse,
     DeliveryClaimRequest,
     DeliveryStatus,
     DeliveryUpdateRequest,
@@ -93,12 +99,15 @@ from app.schemas import (
     EventDeliveryStatus,
     LeaseRecoveryResponse,
     LogisticsPlanResponse,
+    NotificationListResponse,
+    NotificationRecord,
     PartnerRecord,
     PartnerServiceType,
     PortRecord,
     PortType,
     RouteRecord,
     ShipmentCollaborationsResponse,
+    ShipmentCoordinationState,
     ShipmentDocumentRequirementsRecord,
     ShipmentDocumentRequirementsRequest,
     ShipmentRequest,
@@ -106,8 +115,18 @@ from app.schemas import (
     ShipmentTaskRecord,
     ShipmentTasksListResponse,
     ShipmentTaskUpdateRequest,
+    ShipmentUpdate,
+    ShipmentUpdateListResponse,
+    StakeholderRole,
+    UpdateCategory,
+    UpdateDeliveriesProcessResponse,
+    UpdateDeliveryOutcomeItem,
+    UserCoordinationRunRequest,
 )
 from app.shipment_analyzer import ShipmentAnalysisError
+from app.update_agent import UpdateAgent
+from app.update_service import UnauthorizedNotificationAccessError, UpdateService
+from app.workflow_outbox import WorkflowOutboxService
 
 
 class ErrorResponse(BaseModel):
@@ -175,23 +194,48 @@ def get_data_loader() -> LogisticsDataLoader:
 def get_planning_agent(
     data_loader: LogisticsDataLoader = Depends(get_data_loader),
 ) -> LogisticsPlanningAgent:
-    """Dependency constructing a LogisticsPlanningAgent with injected data_loader."""
-    return LogisticsPlanningAgent(data_loader=data_loader, persist_plan=True)
-
-
-def get_collaboration_service(
-    data_loader: LogisticsDataLoader = Depends(get_data_loader),
-) -> CollaborationService:
-    """Dependency constructing a CollaborationService with injected data_loader."""
-    return CollaborationService(data_loader=data_loader)
+    """Dependency constructing a LogisticsPlanningAgent with injected data_loader (single atomic save handled by API service)."""
+    return LogisticsPlanningAgent(data_loader=data_loader, persist_plan=False)
 
 
 class UnauthenticatedAgentError(PermissionError):
-    """Raised when an unauthenticated request attempts an agent-authenticated action."""
+    """Raised when an unauthenticated request attempts an authenticated action."""
 
 
 class UnauthorizedShipmentAccessError(PermissionError):
     """Raised when an authenticated actor lacks access to the target shipment or document."""
+
+
+class UnauthorizedRoleError(PermissionError):
+    """Raised when an authenticated user lacks the required stakeholder role for an endpoint."""
+
+
+class AuthenticatedActorContext(BaseModel):
+    """Verified server-side identity and stakeholder role (or internal agent identity)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    actor_id: str
+    is_internal_agent: bool = False
+    agent_name: Optional[AgentName] = None
+    role: Optional[StakeholderRole] = None
+
+
+_bearer_scheme = HTTPBearer(
+    auto_error=False,
+    bearerFormat="HMAC-SHA256 JWT",
+    description="End-user stakeholder bearer token signed with USER_AUTH_SECRET.",
+)
+_internal_token_scheme = APIKeyHeader(
+    name="X-Internal-Agent-Token",
+    auto_error=False,
+    description="Shared backend-to-agent authentication secret (never expose to frontend).",
+)
+_internal_agent_scheme = APIKeyHeader(
+    name="X-Authenticated-Agent",
+    auto_error=False,
+    description="Internal AgentName paired with X-Internal-Agent-Token.",
+)
 
 
 def get_event_delivery_service(
@@ -207,6 +251,22 @@ def get_event_service(
 ) -> EventService:
     """Dependency constructing an EventService with injected data_loader and delivery_service."""
     return EventService(data_loader=data_loader, delivery_service=delivery_service)
+
+
+def get_workflow_outbox_service(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    event_service: EventService = Depends(get_event_service),
+) -> WorkflowOutboxService:
+    """Dependency constructing a WorkflowOutboxService with injected data_loader and event_service."""
+    return WorkflowOutboxService(data_loader=data_loader, event_service=event_service)
+
+
+def get_collaboration_service(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    outbox_service: WorkflowOutboxService = Depends(get_workflow_outbox_service),
+) -> CollaborationService:
+    """Dependency constructing a CollaborationService with injected data_loader and outbox_service."""
+    return CollaborationService(data_loader=data_loader, outbox_service=outbox_service)
 
 
 def get_document_service(
@@ -230,7 +290,79 @@ def get_blocker_service(
     )
 
 
-def get_authenticated_source_agent(request: Request) -> Optional[AgentName]:
+def get_blocker_agent(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    blocker_service: BlockerService = Depends(get_blocker_service),
+    delivery_service: EventDeliveryService = Depends(get_event_delivery_service),
+    event_service: EventService = Depends(get_event_service),
+) -> BlockerAgent:
+    """Dependency constructing a BlockerAgent with injected services."""
+    return BlockerAgent(
+        data_loader=data_loader,
+        blocker_service=blocker_service,
+        delivery_service=delivery_service,
+        event_service=event_service,
+    )
+
+
+def get_update_service(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+) -> UpdateService:
+    """Dependency constructing an UpdateService with injected data_loader."""
+    return UpdateService(data_loader=data_loader)
+
+
+def get_update_agent(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    delivery_service: EventDeliveryService = Depends(get_event_delivery_service),
+    event_service: EventService = Depends(get_event_service),
+    update_service: UpdateService = Depends(get_update_service),
+) -> UpdateAgent:
+    """Dependency constructing an UpdateAgent with injected event/update services."""
+    return UpdateAgent(
+        data_loader=data_loader,
+        delivery_service=delivery_service,
+        event_service=event_service,
+        update_service=update_service,
+    )
+
+
+def get_coordinator_service(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    delivery_service: EventDeliveryService = Depends(get_event_delivery_service),
+) -> CoordinatorService:
+    """Dependency constructing a CoordinatorService with injected data_loader and delivery_service."""
+    return CoordinatorService(data_loader=data_loader, delivery_service=delivery_service)
+
+
+def get_coordinator_agent(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    delivery_service: EventDeliveryService = Depends(get_event_delivery_service),
+    event_service: EventService = Depends(get_event_service),
+    coordinator_service: CoordinatorService = Depends(get_coordinator_service),
+    document_service: DocumentService = Depends(get_document_service),
+    blocker_agent: BlockerAgent = Depends(get_blocker_agent),
+    update_agent: UpdateAgent = Depends(get_update_agent),
+    outbox_service: WorkflowOutboxService = Depends(get_workflow_outbox_service),
+) -> CoordinatorAgent:
+    """Dependency constructing CoordinatorAgent reusing all existing agent interfaces."""
+    return CoordinatorAgent(
+        data_loader=data_loader,
+        delivery_service=delivery_service,
+        event_service=event_service,
+        coordinator_service=coordinator_service,
+        document_agent=document_service.document_agent,
+        blocker_agent=blocker_agent,
+        update_agent=update_agent,
+        outbox_service=outbox_service,
+    )
+
+
+def get_authenticated_source_agent(
+    request: Request,
+    _internal_token: Optional[str] = Depends(_internal_token_scheme),
+    _internal_agent: Optional[str] = Depends(_internal_agent_scheme),
+) -> Optional[AgentName]:
     """Derive authenticated agent identity from trusted backend context.
 
     - In production/staging, requires backend auth middleware (dependency override) or a valid
@@ -286,10 +418,23 @@ def _b64url_decode(encoded: str) -> bytes:
     return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
 
 
+def _normalize_stakeholder_role(raw_role: Union[StakeholderRole, str]) -> StakeholderRole:
+    if isinstance(raw_role, StakeholderRole):
+        return raw_role
+    clean = str(raw_role or "").strip().lower()
+    if not clean:
+        raise ValueError("Stakeholder role cannot be empty.")
+    try:
+        return StakeholderRole(clean)
+    except ValueError as exc:
+        supported = ", ".join(r.value for r in StakeholderRole)
+        raise ValueError(f"Unsupported stakeholder role '{raw_role}'. Supported: {supported}.") from exc
+
+
 def create_signed_user_token(
     user_id: str,
     *,
-    role: str = "exporter",
+    role: Union[StakeholderRole, str] = StakeholderRole.EXPORTER,
     secret: Optional[str] = None,
     ttl_seconds: int = 3600,
 ) -> str:
@@ -300,11 +445,12 @@ def create_signed_user_token(
     clean_user = user_id.strip()
     if not clean_user:
         raise ValueError("user_id cannot be empty.")
+    validated_role = _normalize_stakeholder_role(role)
 
     header_b64 = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
     payload = {
         "sub": clean_user,
-        "role": role,
+        "role": validated_role.value,
         "iat": int(time.time()),
         "exp": int(time.time()) + int(ttl_seconds),
     }
@@ -319,7 +465,7 @@ def verify_signed_user_token(
     *,
     secret: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Verify an HMAC-SHA256 signed end-user bearer token and return claims."""
+    """Verify an HMAC-SHA256 signed end-user bearer token and return validated claims."""
     signing_secret = (secret if secret is not None else os.getenv("USER_AUTH_SECRET", "")).strip()
     if not signing_secret:
         raise UnauthenticatedAgentError("End-user bearer token authentication is not configured.")
@@ -346,6 +492,12 @@ def verify_signed_user_token(
         raise UnauthenticatedAgentError("User token missing subject ('sub').")
     if not isinstance(exp, (int, float)) or int(exp) < int(time.time()):
         raise UnauthenticatedAgentError("User authentication token has expired.")
+    raw_role = payload.get("role", StakeholderRole.EXPORTER.value)
+    try:
+        validated_role = _normalize_stakeholder_role(str(raw_role))
+    except ValueError as exc:
+        raise UnauthenticatedAgentError(str(exc)) from exc
+    payload["role"] = validated_role.value
     return payload
 
 
@@ -405,15 +557,140 @@ def get_authenticated_shipment_actor(request: Request) -> Optional[str]:
     return None
 
 
+def _is_legacy_public_routes_enabled() -> bool:
+    """Allow unauthenticated Stage 4/5 routes only in explicit development mode."""
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    if app_env != "development":
+        return False
+    return os.getenv("ALLOW_LEGACY_PUBLIC_ROUTES", "true").strip().lower() == "true"
+
+
+def get_authenticated_actor_context(
+    request: Request,
+    actor_id: Optional[str] = Depends(get_authenticated_shipment_actor),
+    _bearer: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+    _internal_token: Optional[str] = Depends(_internal_token_scheme),
+    _internal_agent: Optional[str] = Depends(_internal_agent_scheme),
+) -> Optional[AuthenticatedActorContext]:
+    """Resolve verified actor identity and stakeholder role (preserving dependency overrides)."""
+    if not actor_id:
+        return None
+
+    internal_token = os.getenv("INTERNAL_AGENT_AUTH_TOKEN", "").strip()
+    supplied_token = request.headers.get("X-Internal-Agent-Token", "").strip()
+    if actor_id in {a.value for a in AgentName}:
+        if (internal_token and supplied_token) or not request.headers.get("Authorization", "").strip():
+            return AuthenticatedActorContext(
+                actor_id=actor_id,
+                is_internal_agent=True,
+                agent_name=AgentName(actor_id),
+                role=None,
+            )
+
+    auth_header = request.headers.get("Authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        claims = verify_signed_user_token(auth_header[7:].strip())
+        return AuthenticatedActorContext(
+            actor_id=actor_id,
+            is_internal_agent=False,
+            role=_normalize_stakeholder_role(str(claims["role"])),
+        )
+
+    app_env = os.getenv("APP_ENV", "development").strip().lower()
+    allow_dev_user = os.getenv("ALLOW_DEV_USER_IMPERSONATION", "false").strip().lower() == "true"
+    if app_env == "development" and allow_dev_user and request.headers.get("X-Dev-Actor", "").strip():
+        raw_dev_role = request.headers.get("X-Dev-Role", StakeholderRole.EXPORTER.value).strip()
+        try:
+            dev_role = _normalize_stakeholder_role(raw_dev_role)
+        except ValueError as exc:
+            raise UnauthenticatedAgentError(str(exc)) from exc
+        return AuthenticatedActorContext(
+            actor_id=actor_id,
+            is_internal_agent=False,
+            role=dev_role,
+        )
+
+    return AuthenticatedActorContext(actor_id=actor_id, is_internal_agent=False, role=None)
+
+
 def require_authenticated_shipment_actor(
     actor_id: Optional[str] = Depends(get_authenticated_shipment_actor),
+    _bearer: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+    _internal_token: Optional[str] = Depends(_internal_token_scheme),
+    _internal_agent: Optional[str] = Depends(_internal_agent_scheme),
 ) -> str:
-    """Require an authenticated actor for shipment document operations."""
+    """Require an authenticated actor for shipment operations."""
     if not actor_id:
         raise UnauthenticatedAgentError(
-            "Authentication required for shipment document operations."
+            "Authentication required for shipment operations."
         )
     return actor_id
+
+
+def require_authenticated_actor_context(
+    actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_authenticated_actor_context),
+) -> AuthenticatedActorContext:
+    """Require an authenticated actor identity + role context."""
+    if actor_ctx is None:
+        raise UnauthenticatedAgentError(
+            "Authentication required for shipment operations."
+        )
+    return actor_ctx
+
+
+def get_legacy_route_actor_context(
+    actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_authenticated_actor_context),
+) -> Optional[AuthenticatedActorContext]:
+    """Require authentication in production; permit anonymous calls only when dev legacy flag is enabled."""
+    if actor_ctx is not None:
+        return actor_ctx
+    if _is_legacy_public_routes_enabled():
+        return None
+    raise UnauthenticatedAgentError(
+        "Authentication required: legacy Stage 4/5 routes require a verified Bearer token outside development."
+    )
+
+
+_ALL_STAKEHOLDER_ROLES = frozenset(StakeholderRole)
+_PLANNING_CREATOR_ROLES = frozenset({StakeholderRole.EXPORTER})
+_TASK_CREATOR_ROLES = frozenset(
+    {
+        StakeholderRole.EXPORTER,
+        StakeholderRole.FREIGHT_FORWARDER,
+        StakeholderRole.ORIGIN_CUSTOMS_BROKER,
+        StakeholderRole.DESTINATION_CUSTOMS_BROKER,
+        StakeholderRole.CUSTOMS_BROKER,
+    }
+)
+_OPERATIONAL_WRITE_ROLES = frozenset(
+    {
+        StakeholderRole.EXPORTER,
+        StakeholderRole.FREIGHT_FORWARDER,
+        StakeholderRole.ORIGIN_CUSTOMS_BROKER,
+        StakeholderRole.DESTINATION_CUSTOMS_BROKER,
+        StakeholderRole.CUSTOMS_BROKER,
+        StakeholderRole.SHIPPING_LINE,
+        StakeholderRole.TRANSPORTER,
+    }
+)
+_DOCUMENT_REVIEW_ROLES = _TASK_CREATOR_ROLES
+_COORDINATE_TRIGGER_ROLES = _TASK_CREATOR_ROLES
+
+
+def _authorize_stakeholder_role(
+    actor_ctx: AuthenticatedActorContext,
+    allowed_roles: Union[frozenset[StakeholderRole], set[StakeholderRole]],
+    *,
+    action_description: str,
+) -> None:
+    """Enforce stakeholder role authorization while exempting authenticated internal agents."""
+    if actor_ctx.is_internal_agent or actor_ctx.role is None:
+        return
+    if actor_ctx.role not in allowed_roles:
+        allowed_str = ", ".join(sorted(r.value for r in allowed_roles))
+        raise UnauthorizedRoleError(
+            f"Role '{actor_ctx.role.value}' is not permitted to {action_description}. Required role(s): {allowed_str}."
+        )
 
 
 def _authorize_shipment_access(
@@ -421,7 +698,7 @@ def _authorize_shipment_access(
     shipment_id: str,
     data_loader: LogisticsDataLoader,
 ) -> None:
-    """Verify actor_id is the shipment exporter, an active partner, or an internal agent."""
+    """Verify actor_id is the shipment exporter, an accepted partner, or an internal agent."""
     plan = data_loader.get_plan(shipment_id)
     if plan is None:
         raise RecordNotFoundError(
@@ -435,14 +712,15 @@ def _authorize_shipment_access(
 
     collabs = data_loader.list_collaborations(shipment_id=shipment_id)
     if any(
-        c.partner_id == actor_id
-        and c.status == CollaborationStatus.ACCEPTED
+        c.status == CollaborationStatus.ACCEPTED
+        and c.partner_user_id is not None
+        and c.partner_user_id == actor_id
         for c in collabs
     ):
         return
 
     raise UnauthorizedShipmentAccessError(
-        f"Actor '{actor_id}' is not authorized to access documents for shipment '{shipment_id}'."
+        f"Actor '{actor_id}' is not authorized to access shipment '{shipment_id}'."
     )
 
 
@@ -705,6 +983,19 @@ def create_app() -> FastAPI:
             content=body.model_dump(mode="json"),
         )
 
+    @application.exception_handler(UnauthorizedRoleError)
+    async def unauthorized_role_handler(
+        request: Request, exc: UnauthorizedRoleError
+    ) -> JSONResponse:
+        body = ErrorResponse(
+            error_code="UNAUTHORIZED_ROLE",
+            message=str(exc),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content=body.model_dump(mode="json"),
+        )
+
     @application.exception_handler(DocumentQuarantinedError)
     async def document_quarantined_handler(
         request: Request, exc: DocumentQuarantinedError
@@ -737,6 +1028,45 @@ def create_app() -> FastAPI:
     ) -> JSONResponse:
         body = ErrorResponse(
             error_code="BLOCKER_VALIDATION_ERROR",
+            message=str(exc),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content=body.model_dump(mode="json"),
+        )
+
+    @application.exception_handler(UnauthorizedNotificationAccessError)
+    async def unauthorized_notification_handler(
+        request: Request, exc: UnauthorizedNotificationAccessError
+    ) -> JSONResponse:
+        body = ErrorResponse(
+            error_code="UNAUTHORIZED_NOTIFICATION_ACCESS",
+            message=str(exc),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content=body.model_dump(mode="json"),
+        )
+
+    @application.exception_handler(CoordinationAuthorizationError)
+    async def coordination_auth_error_handler(
+        request: Request, exc: CoordinationAuthorizationError
+    ) -> JSONResponse:
+        body = ErrorResponse(
+            error_code="UNAUTHORIZED_COORDINATION_ACTION",
+            message=str(exc),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content=body.model_dump(mode="json"),
+        )
+
+    @application.exception_handler(CoordinationValidationError)
+    async def coordination_validation_error_handler(
+        request: Request, exc: CoordinationValidationError
+    ) -> JSONResponse:
+        body = ErrorResponse(
+            error_code="COORDINATION_VALIDATION_ERROR",
             message=str(exc),
         )
         return JSONResponse(
@@ -789,7 +1119,7 @@ def create_app() -> FastAPI:
     ) -> JSONResponse:
         body = ErrorResponse(
             error_code="DOCUMENT_STORAGE_ERROR",
-            message=str(exc),
+            message="Secure document storage operation failed; internal storage details omitted.",
         )
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -854,9 +1184,11 @@ def create_app() -> FastAPI:
         "/api/v1/planning/generate",
         response_model=LogisticsPlanResponse,
         tags=["Planning"],
-        summary="Generate a complete advisory logistics plan for a shipment",
+        summary="Generate a complete advisory logistics plan for a shipment (Exporter Bearer auth required in production)",
         responses={
             400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
             422: {"model": ErrorResponse},
             500: {"model": ErrorResponse},
             503: {"model": ErrorResponse},
@@ -864,11 +1196,34 @@ def create_app() -> FastAPI:
     )
     def generate_planning_recommendations(
         payload: ShipmentRequest,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
         agent: LogisticsPlanningAgent = Depends(get_planning_agent),
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_legacy_route_actor_context),
     ) -> LogisticsPlanResponse:
+        existing_plan = data_loader.get_plan(payload.shipment_id)
+        if actor_ctx is not None and not actor_ctx.is_internal_agent:
+            _authorize_stakeholder_role(
+                actor_ctx,
+                _PLANNING_CREATOR_ROLES,
+                action_description="create or regenerate a shipment logistics plan",
+            )
+            if payload.exporter_id != actor_ctx.actor_id:
+                raise UnauthorizedShipmentAccessError(
+                    f"Actor '{actor_ctx.actor_id}' cannot create or modify a shipment for exporter '{payload.exporter_id}'."
+                )
+            if existing_plan is not None and existing_plan.exporter_id != actor_ctx.actor_id:
+                raise UnauthorizedShipmentAccessError(
+                    f"Shipment '{payload.shipment_id}' belongs to another exporter and cannot be overwritten."
+                )
+
+        is_new_shipment = existing_plan is None
         plan = agent.generate_plan(payload)
-        collab_service.record_plan_generated(plan)
+        collab_service.record_plan_generated(
+            plan,
+            authenticated_actor_id=actor_ctx.actor_id if actor_ctx else None,
+            is_new_shipment=is_new_shipment,
+        )
         return plan
 
     @application.post(
@@ -876,9 +1231,10 @@ def create_app() -> FastAPI:
         response_model=CollaborationRecord,
         status_code=status.HTTP_201_CREATED,
         tags=["Collaborations"],
-        summary="Invite a logistics partner to collaborate on a shipment (status='invited')",
+        summary="Invite a logistics partner to collaborate on a shipment (status='invited'; Exporter Bearer auth required in production)",
         responses={
             400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
             403: {"model": ErrorResponse},
             404: {"model": ErrorResponse},
             409: {"model": ErrorResponse},
@@ -887,16 +1243,35 @@ def create_app() -> FastAPI:
     )
     def invite_partner(
         payload: CollaborationInviteRequest,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_legacy_route_actor_context),
     ) -> CollaborationRecord:
-        return collab_service.invite_partner(payload)
+        if actor_ctx is not None:
+            _authorize_shipment_access(actor_ctx.actor_id, payload.shipment_id, data_loader)
+            if not actor_ctx.is_internal_agent:
+                _authorize_stakeholder_role(
+                    actor_ctx,
+                    _PLANNING_CREATOR_ROLES,
+                    action_description="invite collaborators to a shipment",
+                )
+                plan = data_loader.get_plan(payload.shipment_id)
+                if plan is not None and plan.exporter_id != actor_ctx.actor_id:
+                    raise UnauthorizedShipmentAccessError(
+                        f"Only the shipment exporter can invite partners for '{payload.shipment_id}'."
+                    )
+        return collab_service.invite_partner(
+            payload,
+            authenticated_actor_id=actor_ctx.actor_id if actor_ctx else None,
+        )
 
     @application.post(
         "/api/v1/planning/collaborations/respond",
         response_model=CollaborationRecord,
         tags=["Collaborations"],
-        summary="Record a partner's acceptance or rejection for a pending invitation",
+        summary="Record an invited partner's acceptance or rejection for a pending invitation",
         responses={
+            401: {"model": ErrorResponse},
             403: {"model": ErrorResponse},
             404: {"model": ErrorResponse},
             409: {"model": ErrorResponse},
@@ -906,20 +1281,50 @@ def create_app() -> FastAPI:
     def respond_to_collaboration(
         payload: CollaborationRespondRequest,
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_authenticated_actor_context),
     ) -> CollaborationRecord:
-        return collab_service.respond_to_invitation(payload)
+        existing = collab_service.data_loader.get_collaboration(payload.collaboration_id)
+        app_env = os.getenv("APP_ENV", "development").strip().lower()
+        if actor_ctx is None and (app_env == "production" or existing.partner_user_id is not None):
+            raise UnauthenticatedAgentError(
+                "Authentication required to respond to a collaboration invitation."
+            )
+        if actor_ctx is not None and not actor_ctx.is_internal_agent and actor_ctx.role is not None:
+            expected_partner_role = StakeholderRole(existing.partner_service_type.value)
+            # Reject explicit non-exporter mismatched roles (e.g. transporter accepting forwarder invite);
+            # block shipment exporter from accepting their own partner invite as well.
+            if actor_ctx.actor_id == existing.exporter_id:
+                raise UnauthorizedPartnerActionError(
+                    f"Exporter '{actor_ctx.actor_id}' cannot accept or reject partner invitation '{existing.collaboration_id}'."
+                )
+            if actor_ctx.role != StakeholderRole.EXPORTER and actor_ctx.role != expected_partner_role:
+                raise UnauthorizedRoleError(
+                    f"Role '{actor_ctx.role.value}' cannot respond to a '{expected_partner_role.value}' invitation."
+                )
+        return collab_service.respond_to_invitation(
+            payload,
+            authenticated_actor_id=actor_ctx.actor_id if actor_ctx else None,
+        )
 
     @application.get(
         "/api/v1/planning/{shipment_id}/collaborations",
         response_model=ShipmentCollaborationsResponse,
         tags=["Collaborations"],
         summary="Retrieve all collaboration invitations and responses for a shipment",
-        responses={404: {"model": ErrorResponse}},
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
     )
     def get_shipment_collaborations(
         shipment_id: str,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_legacy_route_actor_context),
     ) -> ShipmentCollaborationsResponse:
+        if actor_ctx is not None:
+            _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
         return collab_service.list_shipment_collaborations(shipment_id)
 
     @application.get(
@@ -927,12 +1332,20 @@ def create_app() -> FastAPI:
         response_model=ActivityListResponse,
         tags=["Activities"],
         summary="Retrieve stored chronological activity history for a shipment",
-        responses={404: {"model": ErrorResponse}},
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
     )
     def get_shipment_activities(
         shipment_id: str,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_legacy_route_actor_context),
     ) -> ActivityListResponse:
+        if actor_ctx is not None:
+            _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
         return collab_service.list_shipment_activities(shipment_id)
 
     @application.post(
@@ -941,26 +1354,52 @@ def create_app() -> FastAPI:
         status_code=status.HTTP_201_CREATED,
         tags=["Tasks"],
         summary="Create a preparation task linked to a shipment",
-        responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
     )
     def create_shipment_task(
         shipment_id: str,
         payload: ShipmentTaskCreateRequest,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_legacy_route_actor_context),
     ) -> ShipmentTaskRecord:
-        return collab_service.create_task(shipment_id, payload)
+        if actor_ctx is not None:
+            _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+            _authorize_stakeholder_role(
+                actor_ctx,
+                _TASK_CREATOR_ROLES,
+                action_description="create shipment preparation tasks",
+            )
+        return collab_service.create_task(
+            shipment_id,
+            payload,
+            authenticated_actor_id=actor_ctx.actor_id if actor_ctx else None,
+        )
 
     @application.get(
         "/api/v1/planning/{shipment_id}/tasks",
         response_model=ShipmentTasksListResponse,
         tags=["Tasks"],
         summary="List all tasks for a shipment",
-        responses={404: {"model": ErrorResponse}},
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
     )
     def list_shipment_tasks(
         shipment_id: str,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_legacy_route_actor_context),
     ) -> ShipmentTasksListResponse:
+        if actor_ctx is not None:
+            _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
         return collab_service.list_tasks(shipment_id)
 
     @application.patch(
@@ -969,6 +1408,8 @@ def create_app() -> FastAPI:
         tags=["Tasks"],
         summary="Update status or details of an existing shipment task",
         responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
             404: {"model": ErrorResponse},
             409: {"model": ErrorResponse},
             422: {"model": ErrorResponse},
@@ -978,9 +1419,23 @@ def create_app() -> FastAPI:
         shipment_id: str,
         task_id: str,
         payload: ShipmentTaskUpdateRequest,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
         collab_service: CollaborationService = Depends(get_collaboration_service),
+        actor_ctx: Optional[AuthenticatedActorContext] = Depends(get_legacy_route_actor_context),
     ) -> ShipmentTaskRecord:
-        return collab_service.update_task(shipment_id, task_id, payload)
+        if actor_ctx is not None:
+            _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+            _authorize_stakeholder_role(
+                actor_ctx,
+                _OPERATIONAL_WRITE_ROLES,
+                action_description="update shipment tasks",
+            )
+        return collab_service.update_task(
+            shipment_id,
+            task_id,
+            payload,
+            authenticated_actor_id=actor_ctx.actor_id if actor_ctx else None,
+        )
 
     @application.post(
         "/api/v1/events",
@@ -1015,11 +1470,16 @@ def create_app() -> FastAPI:
         "/api/v1/events/{event_id}",
         response_model=AgentEvent,
         tags=["Events"],
-        summary="Retrieve a single persisted event by event_id",
-        responses={404: {"model": ErrorResponse}},
+        summary="Internal-only: retrieve a single persisted inter-agent event by event_id",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
     )
     def get_agent_event(
         event_id: str,
+        _acting_agent: AgentName = Depends(require_authenticated_agent),
         event_service: EventService = Depends(get_event_service),
     ) -> AgentEvent:
         return event_service.get_event(event_id)
@@ -1028,13 +1488,18 @@ def create_app() -> FastAPI:
         "/api/v1/shipments/{shipment_id}/events",
         response_model=AgentEventListResponse,
         tags=["Events"],
-        summary="List chronological events associated with a shipment",
-        responses={404: {"model": ErrorResponse}},
+        summary="Internal-only: list raw inter-agent events associated with a shipment",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
     )
     def list_shipment_events(
         shipment_id: str,
         event_type: Optional[AgentEventType] = Query(default=None),
         delivery_status: Optional[EventDeliveryStatus] = Query(default=None),
+        _acting_agent: AgentName = Depends(require_authenticated_agent),
         event_service: EventService = Depends(get_event_service),
     ) -> AgentEventListResponse:
         events = event_service.list_events(
@@ -1053,16 +1518,26 @@ def create_app() -> FastAPI:
         "/api/v1/agents/{agent_name}/events",
         response_model=AgentEventListResponse,
         tags=["Events"],
-        summary="List targeted and broadcast events for a specific agent",
-        responses={422: {"model": ErrorResponse}},
+        summary="Internal-only: list targeted and broadcast events for a specific agent",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
     )
     def list_agent_events(
         agent_name: AgentName,
         include_broadcast: bool = Query(default=True),
         shipment_id: Optional[str] = Query(default=None),
         delivery_status: Optional[EventDeliveryStatus] = Query(default=None),
+        acting_agent: AgentName = Depends(require_authenticated_agent),
         event_service: EventService = Depends(get_event_service),
     ) -> AgentEventListResponse:
+        app_env = os.getenv("APP_ENV", "development").strip().lower()
+        if app_env != "development" and acting_agent not in {agent_name, AgentName.COORDINATOR_AGENT}:
+            raise UnauthorizedAgentActionError(
+                f"Agent '{acting_agent.value}' cannot inspect events for '{agent_name.value}'."
+            )
         events = event_service.list_events_for_agent(
             agent_name=agent_name,
             include_broadcast=include_broadcast,
@@ -1106,11 +1581,16 @@ def create_app() -> FastAPI:
         "/api/v1/events/{event_id}/deliveries",
         response_model=EventDeliveryListResponse,
         tags=["Deliveries"],
-        summary="List independent per-recipient delivery records for an event",
-        responses={404: {"model": ErrorResponse}},
+        summary="Internal-only: list independent per-recipient delivery records for an event",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
     )
     def list_event_deliveries(
         event_id: str,
+        _acting_agent: AgentName = Depends(require_authenticated_agent),
         delivery_service: EventDeliveryService = Depends(get_event_delivery_service),
     ) -> EventDeliveryListResponse:
         deliveries = delivery_service.list_deliveries_for_event(event_id)
@@ -1211,13 +1691,17 @@ def create_app() -> FastAPI:
         "/api/v1/deliveries/recover-leases",
         response_model=LeaseRecoveryResponse,
         tags=["Deliveries"],
-        summary="Recover expired processing leases for retry or mark max-attempts failed",
-        responses={401: {"model": ErrorResponse}},
+        summary="Recover expired processing leases for retry or mark max-attempts failed (Coordinator only)",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
     )
     def recover_delivery_leases(
-        _acting_agent: AgentName = Depends(require_authenticated_agent),
+        acting_agent: AgentName = Depends(require_authenticated_agent),
         delivery_service: EventDeliveryService = Depends(get_event_delivery_service),
     ) -> LeaseRecoveryResponse:
+        if acting_agent != AgentName.COORDINATOR_AGENT:
+            raise UnauthorizedAgentActionError(
+                f"Agent '{acting_agent.value}' cannot invoke global lease recovery; requires 'coordinator_agent'."
+            )
         return delivery_service.recover_expired_leases()
 
     @application.post(
@@ -1238,11 +1722,16 @@ def create_app() -> FastAPI:
         shipment_id: str,
         file: UploadFile = File(...),
         auto_process: bool = Query(default=False),
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         doc_service: DocumentService = Depends(get_document_service),
     ) -> DocumentMetadata:
-        _authorize_shipment_access(actor_id, shipment_id, data_loader)
+        _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="upload shipment documents",
+        )
         max_allowed = doc_service.storage_config.max_bytes
         chunks: List[bytes] = []
         total_read = 0
@@ -1262,7 +1751,7 @@ def create_app() -> FastAPI:
             filename=file.filename,
             content_type=file.content_type,
             data=raw_bytes,
-            uploaded_by=actor_id,
+            uploaded_by=actor_ctx.actor_id,
             auto_process=auto_process,
         )
         return metadata
@@ -1344,19 +1833,33 @@ def create_app() -> FastAPI:
     def process_shipment_document(
         document_id: str,
         force_reprocess: bool = Query(default=False),
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         doc_service: DocumentService = Depends(get_document_service),
     ) -> DocumentProcessResponse:
         doc = doc_service.get_document(document_id)
-        _authorize_shipment_access(actor_id, doc.shipment_id, data_loader)
+        _authorize_shipment_access(actor_ctx.actor_id, doc.shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="trigger document extraction and validation",
+        )
         return doc_service.process_document(document_id, force_reprocess=force_reprocess)
 
     @application.get(
         "/api/v1/documents/{document_id}/download",
         tags=["Documents"],
         summary="Securely download the original uploaded file after authorization",
-        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+        responses={
+            200: {
+                "content": {"application/octet-stream": {}},
+                "description": "Original uploaded file returned as a safe attachment.",
+            },
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            500: {"model": ErrorResponse},
+        },
     )
     def download_shipment_document(
         document_id: str,
@@ -1392,12 +1895,17 @@ def create_app() -> FastAPI:
     def configure_shipment_document_requirements(
         shipment_id: str,
         payload: ShipmentDocumentRequirementsRequest,
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         doc_service: DocumentService = Depends(get_document_service),
     ) -> ShipmentDocumentRequirementsRecord:
-        _authorize_shipment_access(actor_id, shipment_id, data_loader)
-        return doc_service.configure_requirements(shipment_id, payload, actor_id=actor_id)
+        _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            {StakeholderRole.EXPORTER, StakeholderRole.FREIGHT_FORWARDER},
+            action_description="configure required shipment document checklists",
+        )
+        return doc_service.configure_requirements(shipment_id, payload, actor_id=actor_ctx.actor_id)
 
     @application.get(
         "/api/v1/shipments/{shipment_id}/document-requirements",
@@ -1430,13 +1938,18 @@ def create_app() -> FastAPI:
     def review_shipment_document(
         document_id: str,
         payload: DocumentReviewRequest,
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         doc_service: DocumentService = Depends(get_document_service),
     ) -> DocumentProcessResponse:
         doc = doc_service.get_document(document_id)
-        _authorize_shipment_access(actor_id, doc.shipment_id, data_loader)
-        return doc_service.review_document(document_id, payload, reviewer_id=actor_id)
+        _authorize_shipment_access(actor_ctx.actor_id, doc.shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _DOCUMENT_REVIEW_ROLES,
+            action_description="review or approve shipment document fields",
+        )
+        return doc_service.review_document(document_id, payload, reviewer_id=actor_ctx.actor_id)
 
     @application.post(
         "/api/v1/shipments/{shipment_id}/blockers/analyze",
@@ -1447,12 +1960,17 @@ def create_app() -> FastAPI:
     )
     def analyze_shipment_blockers(
         shipment_id: str,
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         blocker_service: BlockerService = Depends(get_blocker_service),
     ) -> BlockerAnalysisResponse:
-        _authorize_shipment_access(actor_id, shipment_id, data_loader)
-        return blocker_service.analyze_shipment(shipment_id, actor_id=actor_id)
+        _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="run blocker analysis for a shipment",
+        )
+        return blocker_service.analyze_shipment(shipment_id, actor_id=actor_ctx.actor_id)
 
     @application.get(
         "/api/v1/shipments/{shipment_id}/blockers",
@@ -1527,13 +2045,18 @@ def create_app() -> FastAPI:
     def update_blocker_status(
         blocker_id: str,
         payload: BlockerStatusUpdateRequest,
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         blocker_service: BlockerService = Depends(get_blocker_service),
     ) -> BlockerRecord:
         blocker = blocker_service.get_blocker(blocker_id)
-        _authorize_shipment_access(actor_id, blocker.shipment_id, data_loader)
-        return blocker_service.update_blocker_status(blocker_id, payload, actor_id=actor_id)
+        _authorize_shipment_access(actor_ctx.actor_id, blocker.shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="update blocker lifecycle status",
+        )
+        return blocker_service.update_blocker_status(blocker_id, payload, actor_id=actor_ctx.actor_id)
 
     @application.patch(
         "/api/v1/blockers/{blocker_id}/assign",
@@ -1550,13 +2073,18 @@ def create_app() -> FastAPI:
     def assign_blocker_stakeholder(
         blocker_id: str,
         payload: BlockerAssignRequest,
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         blocker_service: BlockerService = Depends(get_blocker_service),
     ) -> BlockerRecord:
         blocker = blocker_service.get_blocker(blocker_id)
-        _authorize_shipment_access(actor_id, blocker.shipment_id, data_loader)
-        return blocker_service.assign_blocker(blocker_id, payload, actor_id=actor_id)
+        _authorize_shipment_access(actor_ctx.actor_id, blocker.shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="assign blockers to stakeholders",
+        )
+        return blocker_service.assign_blocker(blocker_id, payload, actor_id=actor_ctx.actor_id)
 
     @application.post(
         "/api/v1/blockers/{blocker_id}/tasks",
@@ -1576,19 +2104,237 @@ def create_app() -> FastAPI:
         blocker_id: str,
         response: Response,
         payload: Optional[BlockerTaskCreateRequest] = None,
-        actor_id: str = Depends(require_authenticated_shipment_actor),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
         data_loader: LogisticsDataLoader = Depends(get_data_loader),
         blocker_service: BlockerService = Depends(get_blocker_service),
     ) -> ShipmentTaskRecord:
         blocker = blocker_service.get_blocker(blocker_id)
-        _authorize_shipment_access(actor_id, blocker.shipment_id, data_loader)
+        _authorize_shipment_access(actor_ctx.actor_id, blocker.shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _TASK_CREATOR_ROLES,
+            action_description="create resolution tasks from blockers",
+        )
         before_ids = set(blocker.linked_task_ids)
         task, _updated = blocker_service.create_task_for_blocker(
-            blocker_id, payload, actor_id=actor_id
+            blocker_id, payload, actor_id=actor_ctx.actor_id
         )
         if task.task_id in before_ids:
             response.status_code = status.HTTP_200_OK
         return task
+
+    @application.get(
+        "/api/v1/shipments/{shipment_id}/updates",
+        response_model=ShipmentUpdateListResponse,
+        tags=["Updates"],
+        summary="List sanitized stakeholder updates generated for a shipment",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    )
+    def list_shipment_updates(
+        shipment_id: str,
+        category: Optional[UpdateCategory] = Query(default=None),
+        actor_id: str = Depends(require_authenticated_shipment_actor),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        update_service: UpdateService = Depends(get_update_service),
+    ) -> ShipmentUpdateListResponse:
+        _authorize_shipment_access(actor_id, shipment_id, data_loader)
+        return update_service.list_shipment_updates(shipment_id, category=category)
+
+    @application.get(
+        "/api/v1/updates/{update_id}",
+        response_model=ShipmentUpdate,
+        tags=["Updates"],
+        summary="Retrieve a single ShipmentUpdate after enforcing shipment access control",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    )
+    def get_shipment_update(
+        update_id: str,
+        actor_id: str = Depends(require_authenticated_shipment_actor),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        update_service: UpdateService = Depends(get_update_service),
+    ) -> ShipmentUpdate:
+        upd = update_service.get_update(update_id)
+        _authorize_shipment_access(actor_id, upd.shipment_id, data_loader)
+        return upd
+
+    @application.get(
+        "/api/v1/shipments/{shipment_id}/notifications",
+        response_model=NotificationListResponse,
+        tags=["Updates"],
+        summary="List private notifications scoped strictly to the authenticated stakeholder",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    )
+    def list_shipment_notifications(
+        shipment_id: str,
+        unread_only: bool = Query(default=False),
+        actor_id: str = Depends(require_authenticated_shipment_actor),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        update_service: UpdateService = Depends(get_update_service),
+    ) -> NotificationListResponse:
+        _authorize_shipment_access(actor_id, shipment_id, data_loader)
+        return update_service.list_shipment_notifications(
+            shipment_id,
+            actor_id=actor_id,
+            unread_only=unread_only,
+        )
+
+    @application.patch(
+        "/api/v1/notifications/{notification_id}/read",
+        response_model=NotificationRecord,
+        tags=["Updates"],
+        summary="Mark an authenticated stakeholder's own notification as read",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    )
+    def mark_notification_as_read(
+        notification_id: str,
+        actor_id: str = Depends(require_authenticated_shipment_actor),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        update_service: UpdateService = Depends(get_update_service),
+    ) -> NotificationRecord:
+        notif = update_service.get_notification(notification_id)
+        _authorize_shipment_access(actor_id, notif.shipment_id, data_loader)
+        return update_service.mark_notification_read(notification_id, actor_id=actor_id)
+
+    @application.post(
+        "/api/v1/agents/update_agent/deliveries/process",
+        response_model=UpdateDeliveriesProcessResponse,
+        tags=["Updates", "Deliveries"],
+        summary="Internal agent endpoint for Update Agent to process its pending event deliveries",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}},
+    )
+    def process_update_agent_deliveries(
+        max_items: int = Query(default=50, ge=1, le=200),
+        acting_agent: AgentName = Depends(require_authenticated_agent),
+        update_agent: UpdateAgent = Depends(get_update_agent),
+    ) -> UpdateDeliveriesProcessResponse:
+        if acting_agent != AgentName.UPDATE_AGENT:
+            raise UnauthorizedAgentActionError(
+                f"Agent '{acting_agent.value}' cannot invoke Update Agent delivery processing."
+            )
+        outcomes = update_agent.process_pending_deliveries(max_items=max_items)
+        items: List[UpdateDeliveryOutcomeItem] = []
+        processed = 0
+        failed = 0
+        skipped = 0
+        for o in outcomes:
+            if o.error is not None:
+                failed += 1
+            elif o.skipped_irrelevant:
+                skipped += 1
+            else:
+                processed += 1
+            items.append(
+                UpdateDeliveryOutcomeItem(
+                    delivery_id=o.delivery.delivery_id,
+                    event_id=o.delivery.event_id,
+                    delivery_status=o.delivery.delivery_status,
+                    update_id=o.result.update.update_id if o.result else None,
+                    notification_count=len(o.result.notifications) if o.result else 0,
+                    skipped_irrelevant=o.skipped_irrelevant,
+                    error=o.error,
+                )
+            )
+        return UpdateDeliveriesProcessResponse(
+            processed_count=processed,
+            failed_count=failed,
+            skipped_count=skipped,
+            results=items,
+        )
+
+    @application.post(
+        "/api/v1/agents/coordinator_agent/deliveries/process",
+        response_model=CoordinatorCycleResponse,
+        tags=["Coordinator", "Deliveries"],
+        summary="Internal agent endpoint for Coordinator Agent to recover leases, drain deliveries, and run bounded cascades",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    def process_coordinator_agent_deliveries(
+        shipment_id: Optional[str] = Query(default=None),
+        payload: Optional[CoordinationRunRequest] = None,
+        acting_agent: AgentName = Depends(require_authenticated_agent),
+        coordinator_agent: CoordinatorAgent = Depends(get_coordinator_agent),
+    ) -> CoordinatorCycleResponse:
+        if acting_agent != AgentName.COORDINATOR_AGENT:
+            raise UnauthorizedAgentActionError(
+                f"Agent '{acting_agent.value}' cannot invoke Coordinator Agent orchestration."
+            )
+        req = payload or CoordinationRunRequest()
+        return coordinator_agent.run_coordination_cycle(
+            shipment_id=shipment_id,
+            authorized_internal=True,
+            acting_agent=acting_agent,
+            recover_leases=req.recover_leases,
+            cascade=req.cascade,
+            max_cascade_rounds=req.max_cascade_rounds,
+            max_items_per_step=req.max_items_per_step,
+            worker_id=req.worker_id,
+        )
+
+    @application.post(
+        "/api/v1/shipments/{shipment_id}/coordinate",
+        response_model=CoordinatorCycleResponse,
+        tags=["Coordinator"],
+        summary="Trigger shipment-scoped bounded multi-agent coordination (no global lease recovery)",
+        responses={
+            400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    def coordinate_shipment_workflow(
+        shipment_id: str,
+        payload: Optional[UserCoordinationRunRequest] = None,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        coordinator_agent: CoordinatorAgent = Depends(get_coordinator_agent),
+    ) -> CoordinatorCycleResponse:
+        _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _COORDINATE_TRIGGER_ROLES,
+            action_description="trigger multi-agent workflow coordination",
+        )
+        req = payload or UserCoordinationRunRequest()
+        if req.recover_leases:
+            raise CoordinationAuthorizationError(
+                "Global expired-lease recovery cannot be triggered by shipment stakeholders."
+            )
+        return coordinator_agent.run_coordination_cycle(
+            shipment_id=shipment_id,
+            authorized_internal=False,
+            acting_agent=None,
+            recover_leases=False,
+            cascade=req.cascade,
+            max_cascade_rounds=req.max_cascade_rounds,
+            max_items_per_step=req.max_items_per_step,
+        )
+
+    @application.get(
+        "/api/v1/shipments/{shipment_id}/coordination",
+        response_model=ShipmentCoordinationState,
+        tags=["Coordinator"],
+        summary="Retrieve shipment coordination readiness state (separate from physical shipment status)",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+        },
+    )
+    def get_shipment_coordination_state(
+        shipment_id: str,
+        actor_id: str = Depends(require_authenticated_shipment_actor),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        coordinator_service: CoordinatorService = Depends(get_coordinator_service),
+    ) -> ShipmentCoordinationState:
+        _authorize_shipment_access(actor_id, shipment_id, data_loader)
+        return coordinator_service.get_live_coordination_state(shipment_id)
 
     @application.get(
         "/api/v1/ports",

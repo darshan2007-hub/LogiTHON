@@ -51,14 +51,23 @@ class BlockerDetectionConfig(BaseModel):
                         roles.append(PartnerServiceType(cleaned))
                     except ValueError:
                         continue
+
+        def _safe_float(name: str, default: float) -> float:
+            try:
+                return float(os.getenv(name, str(default)))
+            except (TypeError, ValueError):
+                return default
+
+        def _safe_int(name: str, default: int) -> int:
+            try:
+                return int(os.getenv(name, str(default)))
+            except (TypeError, ValueError):
+                return default
+
         return cls(
-            pending_invitation_threshold_hours=float(
-                os.getenv("BLOCKER_PENDING_INVITATION_HOURS", "48")
-            ),
-            stakeholder_response_threshold_hours=float(
-                os.getenv("BLOCKER_STAKEHOLDER_THRESHOLD_HOURS", "48")
-            ),
-            imminent_ready_days_threshold=int(os.getenv("BLOCKER_IMMINENT_DAYS", "3")),
+            pending_invitation_threshold_hours=_safe_float("BLOCKER_PENDING_INVITATION_HOURS", 48.0),
+            stakeholder_response_threshold_hours=_safe_float("BLOCKER_STAKEHOLDER_THRESHOLD_HOURS", 48.0),
+            imminent_ready_days_threshold=_safe_int("BLOCKER_IMMINENT_DAYS", 3),
             required_partner_roles=roles,
         )
 
@@ -301,6 +310,39 @@ class BlockerDetector:
                 )
                 continue
 
+            if doc.processing_status == DocumentStatus.REJECTED:
+                candidates.append(
+                    BlockerCandidate(
+                        shipment_id=shipment_id,
+                        category=BlockerCategory.DOCUMENT_BLOCKER,
+                        risk_nature=BlockerRiskNature.CONFIRMED_BLOCKER,
+                        title=f"Document rejected: {doc.document_type.value}",
+                        description=(
+                            f"Document {doc.document_id} ({doc.original_filename}) was rejected "
+                            "during review and must be replaced or corrected."
+                        ),
+                        source_type="document",
+                        source_id=doc.document_id,
+                        evidence=[
+                            BlockerEvidence(
+                                source_type="document",
+                                source_id=doc.document_id,
+                                field_or_status="processing_status",
+                                observed_value=doc.processing_status.value,
+                            )
+                        ],
+                        responsible_stakeholder_role="exporter",
+                        responsible_user_id=plan.exporter_id,
+                        recommended_action=(
+                            f"Upload a corrected {doc.document_type.value} replacement for rejected document {doc.document_id}."
+                        ),
+                        detection_rule_id="DOC_REJECTED",
+                        is_imminent_milestone=is_imminent,
+                        is_required_workflow_step=True,
+                    )
+                )
+                continue
+
             if doc.processing_status == DocumentStatus.NEEDS_REVIEW:
                 # Document requiring review is a potential risk / advisory item, NOT a confirmed delay
                 candidates.append(
@@ -385,6 +427,11 @@ class BlockerDetector:
     ) -> None:
         current_date = now.date()
         tasks = self.data_loader.list_tasks(shipment_id=shipment_id)
+        linked_blocker_task_ids = {
+            tid
+            for blk in self.data_loader.list_blockers(shipment_id=shipment_id)
+            for tid in blk.linked_task_ids
+        }
         for task in tasks:
             if task.status in {TaskStatus.COMPLETED, TaskStatus.CANCELLED}:
                 continue
@@ -482,8 +529,10 @@ class BlockerDetector:
                 )
                 continue
 
-            if task.priority in {"high", "critical"} and not (
-                (task.idempotency_key or "").startswith("blocker-task:")
+            if (
+                task.priority in {"high", "critical"}
+                and not (task.idempotency_key or "").startswith("blocker-task:")
+                and task.task_id not in linked_blocker_task_ids
             ):
                 candidates.append(
                     BlockerCandidate(
@@ -596,7 +645,7 @@ class BlockerDetector:
                                 )
                             ],
                             responsible_stakeholder_role=role_label,
-                            responsible_user_id=collab.partner_id,
+                            responsible_user_id=collab.partner_user_id,
                             recommended_action=(
                                 f"Follow up with {collab.partner_name} ({collab.partner_id}) or invite a backup {role_label}."
                             ),

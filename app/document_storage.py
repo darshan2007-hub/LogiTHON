@@ -7,6 +7,7 @@ import io
 import os
 import re
 import tempfile
+import threading
 import uuid
 import warnings
 import xml.etree.ElementTree as ET
@@ -67,6 +68,9 @@ _BINARY_BLACKLIST_PREFIXES = (
     b"PK\x03\x04",
 )
 _SAFE_DIR_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+_PIL_MAX_PIXELS_LOCK = threading.Lock()
 
 
 class DocumentValidationError(ValueError):
@@ -190,12 +194,12 @@ class LocalFilesystemDocumentStorage(DocumentStorageBackend):
         except Exception as exc:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
-            raise StorageAccessError(f"Failed to write document bytes: {exc}") from exc
+            raise StorageAccessError("Failed to persist uploaded document bytes securely.") from exc
 
     def read_bytes(self, storage_key: str) -> bytes:
         target = self._safe_resolve(storage_key)
         if not target.is_file():
-            raise StorageAccessError(f"Stored document missing for key '{storage_key}'.")
+            raise StorageAccessError("Stored document binary is unavailable.")
         return target.read_bytes()
 
     def exists(self, storage_key: str) -> bool:
@@ -278,8 +282,8 @@ def _read_bounded_zip_entry(
 
 def _validate_safe_xml_bytes(raw_xml: bytes, member_name: str, format_label: str) -> None:
     """Verify XML structure without allowing DTD/XXE entity expansion."""
-    upper_head = raw_xml[:4096].upper()
-    if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
+    upper_body = raw_xml.upper()
+    if b"<!DOCTYPE" in upper_body or b"<!ENTITY" in upper_body:
         raise DocumentValidationError(
             f"Forbidden DTD/ENTITY declaration in {format_label.upper()} XML member '{member_name}'."
         )
@@ -374,7 +378,7 @@ def validate_ooxml_archive(
                         raise DocumentValidationError(
                             f"Suspicious actual compression ratio ({actual_ratio:.1f}x) in {format_label.upper()} member '{info.filename}'."
                         )
-                if info.filename in core_xml_members:
+                if info.filename in core_xml_members or info.filename.lower().endswith((".xml", ".rels")):
                     _validate_safe_xml_bytes(member_bytes, info.filename, format_label)
     except zipfile.BadZipFile as exc:
         raise DocumentValidationError(
@@ -384,29 +388,30 @@ def validate_ooxml_archive(
 
 def validate_image_bytes(data: bytes, *, max_pixels: int = 25_000_000) -> Tuple[int, int]:
     """Validate image structure and dimensions safely without triggering decompression bombs."""
-    prior_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = max_pixels
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as img:
-                width, height = img.size
-                if width <= 0 or height <= 0 or (width * height) > max_pixels:
-                    raise DocumentValidationError(
-                        f"Image dimensions ({width}x{height}) exceed max pixel limit ({max_pixels})."
-                    )
-                img.verify()
-                return width, height
-    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-        raise DocumentValidationError(
-            f"Image exceeds safe pixel decompression limit ({max_pixels} pixels): {exc}"
-        ) from exc
-    except DocumentValidationError:
-        raise
-    except (UnidentifiedImageError, Exception) as exc:
-        raise DocumentValidationError(f"Corrupted or unreadable image file: {exc}") from exc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prior_limit
+    with _PIL_MAX_PIXELS_LOCK:
+        prior_limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = max_pixels
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(data)) as img:
+                    width, height = img.size
+                    if width <= 0 or height <= 0 or (width * height) > max_pixels:
+                        raise DocumentValidationError(
+                            f"Image dimensions ({width}x{height}) exceed max pixel limit ({max_pixels})."
+                        )
+                    img.verify()
+                    return width, height
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+            raise DocumentValidationError(
+                f"Image exceeds safe pixel decompression limit ({max_pixels} pixels): {exc}"
+            ) from exc
+        except DocumentValidationError:
+            raise
+        except (UnidentifiedImageError, Exception) as exc:
+            raise DocumentValidationError(f"Corrupted or unreadable image file: {exc}") from exc
+        finally:
+            Image.MAX_IMAGE_PIXELS = prior_limit
 
 
 def verify_file_signature(

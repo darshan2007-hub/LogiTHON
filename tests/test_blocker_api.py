@@ -36,6 +36,7 @@ def _setup_api(tmp_path: Path, monkeypatch):
     for shp, exp in (("SHP001", "EXP001"), ("SHP002", "EXP002")):
         r = client.post(
             "/api/v1/planning/generate",
+            headers=_bearer(exp),
             json={
                 "exporter_id": exp,
                 "shipment_id": shp,
@@ -163,6 +164,7 @@ def test_blocker_api_workflow_idempotency_and_authorization(
             shipment_id="SHP001",
             exporter_id="EXP001",
             partner_id=partner.partner_id,
+            partner_user_id="USR-FF-001",
             partner_name=partner.organization_name,
             partner_service_type=partner.service_type,
             requested_responsibility="Ocean freight",
@@ -170,9 +172,11 @@ def test_blocker_api_workflow_idempotency_and_authorization(
             status=CollaborationStatus.INVITED,
         )
     )
+    assert client.get(f"/api/v1/blockers/{blocker_id}", headers=_bearer("USR-FF-001")).status_code == 403
     assert client.get(f"/api/v1/blockers/{blocker_id}", headers=_bearer(partner.partner_id)).status_code == 403
     loader.save_collaboration(collab.model_copy(update={"status": CollaborationStatus.ACCEPTED}))
-    assert client.get(f"/api/v1/blockers/{blocker_id}", headers=_bearer(partner.partner_id)).status_code == 200
+    assert client.get(f"/api/v1/blockers/{blocker_id}", headers=_bearer(partner.partner_id)).status_code == 403
+    assert client.get(f"/api/v1/blockers/{blocker_id}", headers=_bearer("USR-FF-001")).status_code == 200
 
     # 6) Assign stakeholder & create resolution task idempotently (201 then 200)
     assign_resp = client.patch(

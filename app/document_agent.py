@@ -34,7 +34,7 @@ from app.schemas import (
 )
 
 
-_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)[^\s'\"]+")
+_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s'\"]+")
 
 
 def _sanitize_error_message(exc: Exception) -> str:
@@ -146,6 +146,7 @@ class DocumentAgent:
             DocumentStatus.VALIDATION_PASSED,
             DocumentStatus.NEEDS_REVIEW,
             DocumentStatus.VALIDATION_FAILED,
+            DocumentStatus.REJECTED,
         }
         if doc.processing_status in terminal_processed and not force_reprocess:
             existing_ext: Optional[DocumentExtractionResult] = None
@@ -167,15 +168,29 @@ class DocumentAgent:
             )
 
         now = datetime.now(timezone.utc)
-        processing_doc = doc.model_copy(
-            update={
-                "processing_status": DocumentStatus.PROCESSING,
-                "processing_attempts": doc.processing_attempts + 1,
-                "last_error": None,
-                "updated_at": now,
-            }
+        processing_doc, claimed_new = self.data_loader.claim_document_for_processing(
+            document_id,
+            force_reprocess=force_reprocess,
+            now=now,
         )
-        self.data_loader.save_document(processing_doc)
+        if not claimed_new:
+            existing_ext2: Optional[DocumentExtractionResult] = None
+            existing_val2: Optional[DocumentValidationResult] = None
+            try:
+                existing_ext2 = self.data_loader.get_document_extraction(document_id)
+            except Exception:
+                pass
+            try:
+                existing_val2 = self.data_loader.get_document_validation(document_id)
+            except Exception:
+                pass
+            return DocumentProcessResponse(
+                document=processing_doc,
+                extraction=existing_ext2,
+                validation=existing_val2,
+                published_event_ids=[],
+                warnings=["Returned concurrent/existing document processing state (idempotent claim)."],
+            )
 
         published_event_ids: List[str] = []
         try:
@@ -306,21 +321,35 @@ class DocumentAgent:
                 update={
                     "processing_status": DocumentStatus.PROCESSING_FAILED,
                     "extraction_status": ExtractionStatus.FAILED,
+                    "validation_status": DocumentValidationStatus.FAILED,
+                    "review_required": True,
                     "last_error": safe_error,
                     "updated_at": datetime.now(timezone.utc),
                 }
             )
             saved_failed = self.data_loader.save_document(failed_doc)
-            evt_id = self._publish_document_event(
-                shipment_id=saved_failed.shipment_id,
-                event_type=AgentEventType.DOCUMENT_PROCESSING_FAILED,
-                idempotency_key=f"doc:{document_id}:outcome:DOCUMENT_PROCESSING_FAILED",
-                summary=f"Document {document_id} processing failed safely.",
-                document_id=document_id,
-                document_type=saved_failed.document_type,
-                status_value=DocumentStatus.PROCESSING_FAILED.value,
-                details={"failure_reason": type(exc).__name__},
-            )
+            try:
+                evt_id = self._publish_document_event(
+                    shipment_id=saved_failed.shipment_id,
+                    event_type=AgentEventType.DOCUMENT_PROCESSING_FAILED,
+                    idempotency_key=f"doc:{document_id}:outcome:DOCUMENT_PROCESSING_FAILED",
+                    summary=f"Document {document_id} processing failed safely.",
+                    document_id=document_id,
+                    document_type=saved_failed.document_type,
+                    status_value=DocumentStatus.PROCESSING_FAILED.value,
+                    details={"failure_reason": type(exc).__name__},
+                )
+            except DuplicateEventError:
+                evt_id = self._publish_document_event(
+                    shipment_id=saved_failed.shipment_id,
+                    event_type=AgentEventType.DOCUMENT_PROCESSING_FAILED,
+                    idempotency_key=f"doc:{document_id}:outcome:DOCUMENT_PROCESSING_FAILED:attempt:{saved_failed.processing_attempts}",
+                    summary=f"Document {document_id} reprocessing failed safely.",
+                    document_id=document_id,
+                    document_type=saved_failed.document_type,
+                    status_value=DocumentStatus.PROCESSING_FAILED.value,
+                    details={"failure_reason": type(exc).__name__},
+                )
             if evt_id:
                 published_event_ids.append(evt_id)
 

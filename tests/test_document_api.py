@@ -46,6 +46,7 @@ def _build_env(tmp_path: Path, monkeypatch):
     # Seed SHP001 owned by EXP001
     resp = client.post(
         "/api/v1/planning/generate",
+        headers=_auth_headers("EXP001"),
         json={
             "exporter_id": "EXP001",
             "shipment_id": "SHP001",
@@ -255,6 +256,7 @@ def test_identity_spoofing_and_cross_shipment_authorization_controls(
     # Seed a second shipment owned by EXP002
     resp2 = client.post(
         "/api/v1/planning/generate",
+        headers=_auth_headers("EXP002"),
         json={
             "exporter_id": "EXP002",
             "shipment_id": "SHP002",
@@ -340,6 +342,7 @@ def test_identity_spoofing_and_cross_shipment_authorization_controls(
             shipment_id="SHP001",
             exporter_id="EXP001",
             partner_id="PRT001",
+            partner_user_id="USR-PRT-001",
             partner_name="Demo Forwarder",
             partner_service_type=PartnerServiceType.FREIGHT_FORWARDER,
             requested_responsibility="Freight forwarding and export coordination",
@@ -347,9 +350,11 @@ def test_identity_spoofing_and_cross_shipment_authorization_controls(
             status=CollaborationStatus.INVITED,
         )
     )
+    assert client.get(f"/api/v1/documents/{doc1_id}", headers=_auth_headers("USR-PRT-001")).status_code == 403
     assert client.get(f"/api/v1/documents/{doc1_id}", headers=_auth_headers("PRT001")).status_code == 403
 
     loader.save_collaboration(
         collab_invited.model_copy(update={"status": CollaborationStatus.ACCEPTED})
     )
-    assert client.get(f"/api/v1/documents/{doc1_id}", headers=_auth_headers("PRT001")).status_code == 200
+    assert client.get(f"/api/v1/documents/{doc1_id}", headers=_auth_headers("PRT001")).status_code == 403
+    assert client.get(f"/api/v1/documents/{doc1_id}", headers=_auth_headers("USR-PRT-001")).status_code == 200

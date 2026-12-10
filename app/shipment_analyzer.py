@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from datetime import date
 from typing import Dict, List, Literal, Optional, Tuple
@@ -68,7 +69,10 @@ class ShipmentAnalyzer:
         """Map a plain-text product description to a canonical cargo category."""
         lowered = product_description.lower()
         for category, keywords in CARGO_CATEGORY_KEYWORDS.items():
-            if any(keyword in lowered for keyword in keywords):
+            if any(
+                re.search(rf"\b{re.escape(keyword)}(?:s|es)?\b", lowered)
+                for keyword in keywords
+            ):
                 return category
 
         # Optional LLM fallback ONLY for classifying ambiguous descriptions
@@ -309,7 +313,10 @@ class ShipmentAnalyzer:
         return "sea", " ".join(reason_parts), warnings
 
     def _collect_missing_information(
-        self, request: ShipmentRequest
+        self,
+        request: ShipmentRequest,
+        *,
+        total_volume_cbm: Optional[float] = None,
     ) -> Tuple[List[str], List[str], bool]:
         missing: List[str] = []
         questions: List[str] = []
@@ -362,7 +369,7 @@ class ShipmentAnalyzer:
                 if is_required:
                     missing_required = True
 
-        if request.total_weight_kg is None and request.dimensions is None:
+        if request.total_weight_kg is None and total_volume_cbm is None:
             is_complete = False
         else:
             is_complete = not missing_required
@@ -408,7 +415,9 @@ class ShipmentAnalyzer:
                 "Temperature-controlled handling requested; confirm cold-chain facility availability."
             )
 
-        missing_info, clarification_questions, is_complete = self._collect_missing_information(request)
+        missing_info, clarification_questions, is_complete = self._collect_missing_information(
+            request, total_volume_cbm=total_volume_cbm
+        )
 
         return ShipmentAnalysis(
             cargo_type=request.product_description,

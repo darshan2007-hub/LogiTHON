@@ -525,7 +525,7 @@ class BlockerService:
             ),
             related_record_id=saved.blocker_id,
         )
-        assign_sig = f"{saved.responsible_stakeholder_role or ''}:{saved.responsible_user_id or ''}:n{len(saved.resolution_notes)}"
+        assign_sig = f"{saved.responsible_stakeholder_role or ''}:{saved.responsible_user_id or ''}:{now.isoformat()}"
         self._publish_blocker_event(
             blocker=saved,
             event_type=AgentEventType.BLOCKER_UPDATED,

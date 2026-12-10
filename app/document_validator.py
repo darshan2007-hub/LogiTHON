@@ -308,7 +308,7 @@ class DocumentValidator:
             passed = False
         elif review_required or warnings:
             validation_status = DocumentValidationStatus.NEEDS_REVIEW
-            passed = True
+            passed = False
         else:
             validation_status = DocumentValidationStatus.PASSED
             passed = True

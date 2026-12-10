@@ -476,6 +476,12 @@ class DocumentExtractor:
                         )
                         continue
                     ocr_used = True
+                    projected_px = int((page.rect.width * (150.0 / 72.0)) * (page.rect.height * (150.0 / 72.0)))
+                    if projected_px > self.max_image_pixels:
+                        raise DocumentResourceLimitError(
+                            f"PDF scanned page {page_num} projected raster size ({projected_px} pixels) "
+                            f"exceeds limit ({self.max_image_pixels})."
+                        )
                     pix = page.get_pixmap(dpi=150)
                     ocr_res = self.ocr_adapter.extract_text_from_image(
                         pix.tobytes("png"),
@@ -681,11 +687,14 @@ class DocumentExtractor:
         with tempfile.TemporaryDirectory() as tmp_dir:
             in_path = Path(tmp_dir) / "input.doc"
             in_path.write_bytes(data)
-            res = subprocess.run(
-                [soffice, "--headless", "--convert-to", "docx", "--outdir", tmp_dir, str(in_path)],
-                capture_output=True,
-                timeout=30,
-            )
+            try:
+                res = subprocess.run(
+                    [soffice, "--headless", "--convert-to", "docx", "--outdir", tmp_dir, str(in_path)],
+                    capture_output=True,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise DocumentResourceLimitError("Legacy .doc conversion exceeded timeout limit.") from exc
             out_path = Path(tmp_dir) / "input.docx"
             if res.returncode != 0 or not out_path.exists():
                 raise CorruptedDocumentError("LibreOffice conversion failed for legacy .doc file.")

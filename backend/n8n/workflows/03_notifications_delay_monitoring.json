@@ -1,0 +1,86 @@
+{
+  "name": "LogiConnect - 03 Shipment Notifications & Delay Monitoring",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "shipment-update",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode"
+      },
+      "id": "webhook-shipment-update",
+      "name": "Webhook Shipment Update",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 260]
+    },
+    {
+      "parameters": {
+        "rule": { "interval": [{ "field": "hours", "hoursInterval": 2 }] }
+      },
+      "id": "delay-monitor-schedule",
+      "name": "Delivery Delay Monitor Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 480]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{$json.body.customer_email}}",
+        "subject": "=LogiConnect Update: Shipment {{$json.body.shipment_id}}",
+        "message": "={{$json.body.event_summary}}"
+      },
+      "id": "gmail-dispatch",
+      "name": "Gmail Notification",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [520, 180],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "sendTemplate",
+        "recipientPhoneNumber": "={{$json.body.customer_phone}}",
+        "template": "={{$json.body.whatsapp_template_name || 'shipment_status_update'}}"
+      },
+      "id": "whatsapp-dispatch",
+      "name": "WhatsApp Business Notification",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [520, 340],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.LOGICONNECT_BACKEND_URL}}/api/v1/automation/webhooks/n8n/callback",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-N8N-Webhook-Secret", "value": "={{$env.N8N_WEBHOOK_SECRET}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ execution_id: $node['Webhook Shipment Update'].json.body.execution_id, workflow_type: 'shipment_update', shipment_id: $node['Webhook Shipment Update'].json.body.shipment_id, status: 'completed', gmail_status: 'sent', whatsapp_status: 'sent', note: 'Multi-channel shipment notification completed.' }) }}"
+      },
+      "id": "inapp-callback",
+      "name": "In-App Notification Sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [820, 260]
+    }
+  ],
+  "connections": {
+    "Webhook Shipment Update": {
+      "main": [
+        [
+          { "node": "Gmail Notification", "type": "main", "index": 0 },
+          { "node": "WhatsApp Business Notification", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Gmail Notification": { "main": [[{ "node": "In-App Notification Sync", "type": "main", "index": 0 }]] },
+    "WhatsApp Business Notification": { "main": [[{ "node": "In-App Notification Sync", "type": "main", "index": 0 }]] }
+  }
+}

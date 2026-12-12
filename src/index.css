@@ -1,0 +1,155 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #FAF8F5;
+  --color-charcoal: #1A1A1A;
+  --color-accent: #D94E28;
+  --color-accent-hover: #BD411F;
+  --color-secondary: #F0EDE7;
+  --color-border: #DDD8D0;
+  --color-muted: #77736D;
+  --font-serif: "Playfair Display", Georgia, serif;
+}
+
+@layer base {
+  :root {
+    --ivory: #F5F4F0;
+    --ivory-warm: #EBE9E1;
+    --navy: #050A14;
+    --navy-mid: #0B1324;
+    --charcoal: #111824;
+    --blue-industrial: #0052CC;
+    --blue-signal: #1D6FF2;
+    --terracotta: #B62925;
+    --amber-signal: #D97706;
+    --emerald-signal: #059669;
+    --bg-paper: #FAF8F5;
+    --bg-secondary: #F0EDE7;
+    --text-charcoal: #1A1A1A;
+    --text-muted: #77736D;
+    --border-hairline: #DDD8D0;
+    --accent-earthy: #D94E28;
+  }
+
+  html {
+    background-color: var(--ivory);
+    color: var(--navy);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    scroll-behavior: auto;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    overflow-x: hidden;
+  }
+}
+
+.font-display {
+  font-family: 'Barlow Condensed', 'Impact', 'Arial Narrow', sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.font-mono-tech {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.designer-workspace h1,
+.designer-workspace h2,
+.font-editorial {
+  font-family: 'Playfair Display', Georgia, serif;
+  letter-spacing: -0.015em;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Editorial architectural grid lines */
+.bg-grid-dark {
+  background-image:
+    linear-gradient(to right, rgba(245, 244, 240, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(245, 244, 240, 0.045) 1px, transparent 1px);
+  background-size: 72px 72px;
+}
+
+.bg-grid-light {
+  background-image:
+    linear-gradient(to right, rgba(5, 10, 20, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(5, 10, 20, 0.055) 1px, transparent 1px);
+  background-size: 72px 72px;
+}
+
+/* Custom thin scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #FAF8F5;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #CFC9BF;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #0052CC;
+}
+
+@keyframes wakeScroll {
+  0% {
+    transform: translateY(0);
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translateY(-48px);
+    opacity: 0.2;
+  }
+}
+
+@keyframes pulseLine {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.animate-wake {
+  animation: wakeScroll 2.8s linear infinite;
+}
+
+.animate-pulse-line {
+  animation: pulseLine 2.4s ease-in-out infinite;
+}
+
+/* Leaflet editorial styling */
+.leaflet-container {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  background-color: #F0EDE7;
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: #FAF8F5;
+  color: #1A1A1A;
+  border-radius: 2px;
+  border: 1px solid #DDD8D0;
+  box-shadow: 0 4px 12px rgba(26, 26, 26, 0.12);
+}
+
+.leaflet-control-zoom a {
+  background-color: #FAF8F5 !important;
+  color: #1A1A1A !important;
+  border-color: #DDD8D0 !important;
+  border-radius: 0 !important;
+}
+
+.leaflet-control-zoom a:hover {
+  background-color: #F0EDE7 !important;
+}

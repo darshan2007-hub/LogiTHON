@@ -1,0 +1,273 @@
+{
+  "dataset_metadata": {
+    "name": "LogiTHON Demo Ports Directory",
+    "data_source": "demo",
+    "disclaimer": "Sample demonstration dataset for LogiTHON 3.0. Replace or augment with verified port master data in production."
+  },
+  "records": [
+    {
+      "port_id": "PORT-INMAA",
+      "port_code": "INMAA",
+      "name": "Chennai Port",
+      "city": "Chennai",
+      "state_or_region": "Tamil Nadu",
+      "country": "India",
+      "port_type": "sea",
+      "latitude": 13.0846,
+      "longitude": 80.2924,
+      "supported_cargo_types": [
+        "general_cargo",
+        "electronics",
+        "automotive",
+        "textiles",
+        "machinery",
+        "containerized"
+      ],
+      "services": [
+        "FCL",
+        "LCL",
+        "customs_clearance",
+        "container_terminal",
+        "warehousing"
+      ],
+      "connectivity_tier": "hub",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record representing Chennai major container gateway"
+    },
+    {
+      "port_id": "PORT-INENR",
+      "port_code": "INENR",
+      "name": "Kamarajar Port (Ennore)",
+      "city": "Ennore",
+      "state_or_region": "Tamil Nadu",
+      "country": "India",
+      "port_type": "sea",
+      "latitude": 13.2614,
+      "longitude": 80.3292,
+      "supported_cargo_types": [
+        "general_cargo",
+        "automotive",
+        "industrial_equipment",
+        "bulk",
+        "containerized",
+        "electronics"
+      ],
+      "services": [
+        "FCL",
+        "ro_ro",
+        "bulk_handling",
+        "customs_clearance",
+        "container_terminal"
+      ],
+      "connectivity_tier": "major",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record representing Kamarajar Port (Ennore) north of Chennai"
+    },
+    {
+      "port_id": "PORT-INKAT",
+      "port_code": "INKAT",
+      "name": "Kattupalli Port",
+      "city": "Kattupalli",
+      "state_or_region": "Tamil Nadu",
+      "country": "India",
+      "port_type": "sea",
+      "latitude": 13.3077,
+      "longitude": 80.3446,
+      "supported_cargo_types": [
+        "general_cargo",
+        "electronics",
+        "machinery",
+        "textiles",
+        "containerized"
+      ],
+      "services": [
+        "FCL",
+        "LCL",
+        "customs_clearance",
+        "container_terminal",
+        "cold_chain"
+      ],
+      "connectivity_tier": "major",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record representing Kattupalli container terminal"
+    },
+    {
+      "port_id": "PORT-INNSA",
+      "port_code": "INNSA",
+      "name": "Jawaharlal Nehru Port (Nhava Sheva)",
+      "city": "Navi Mumbai",
+      "state_or_region": "Maharashtra",
+      "country": "India",
+      "port_type": "sea",
+      "latitude": 18.9499,
+      "longitude": 72.9513,
+      "supported_cargo_types": [
+        "general_cargo",
+        "electronics",
+        "chemicals",
+        "pharma",
+        "textiles",
+        "containerized"
+      ],
+      "services": [
+        "FCL",
+        "LCL",
+        "customs_clearance",
+        "cold_chain",
+        "hazardous_cargo"
+      ],
+      "connectivity_tier": "hub",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record for western India major hub"
+    },
+    {
+      "port_id": "PORT-MAA-AIR",
+      "port_code": "MAA",
+      "name": "Chennai International Airport Cargo Terminal",
+      "city": "Chennai",
+      "state_or_region": "Tamil Nadu",
+      "country": "India",
+      "port_type": "air",
+      "latitude": 12.9941,
+      "longitude": 80.1709,
+      "supported_cargo_types": [
+        "electronics",
+        "pharma",
+        "perishables",
+        "high_value",
+        "general_cargo"
+      ],
+      "services": [
+        "air_cargo",
+        "express_freight",
+        "customs_clearance",
+        "cold_chain",
+        "security_screening"
+      ],
+      "connectivity_tier": "major",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record for Chennai air freight terminal"
+    },
+    {
+      "port_id": "PORT-SGSIN",
+      "port_code": "SGSIN",
+      "name": "Port of Singapore",
+      "city": "Singapore",
+      "state_or_region": "Singapore",
+      "country": "Singapore",
+      "port_type": "sea",
+      "latitude": 1.2644,
+      "longitude": 103.8220,
+      "supported_cargo_types": [
+        "general_cargo",
+        "electronics",
+        "machinery",
+        "chemicals",
+        "pharma",
+        "containerized",
+        "automotive"
+      ],
+      "services": [
+        "FCL",
+        "LCL",
+        "transshipment",
+        "customs_clearance",
+        "cold_chain",
+        "warehousing"
+      ],
+      "connectivity_tier": "hub",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record for Port of Singapore"
+    },
+    {
+      "port_id": "PORT-SIN-AIR",
+      "port_code": "SIN",
+      "name": "Singapore Changi Airfreight Centre",
+      "city": "Singapore",
+      "state_or_region": "Singapore",
+      "country": "Singapore",
+      "port_type": "air",
+      "latitude": 1.3644,
+      "longitude": 103.9915,
+      "supported_cargo_types": [
+        "electronics",
+        "pharma",
+        "perishables",
+        "high_value",
+        "general_cargo"
+      ],
+      "services": [
+        "air_cargo",
+        "express_freight",
+        "customs_clearance",
+        "cold_chain"
+      ],
+      "connectivity_tier": "hub",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record for Singapore air cargo hub"
+    },
+    {
+      "port_id": "PORT-MYPKG",
+      "port_code": "MYPKG",
+      "name": "Port Klang",
+      "city": "Port Klang",
+      "state_or_region": "Selangor",
+      "country": "Malaysia",
+      "port_type": "sea",
+      "latitude": 3.0005,
+      "longitude": 101.3917,
+      "supported_cargo_types": [
+        "general_cargo",
+        "electronics",
+        "machinery",
+        "containerized"
+      ],
+      "services": [
+        "FCL",
+        "LCL",
+        "transshipment",
+        "customs_clearance"
+      ],
+      "connectivity_tier": "hub",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record for regional Southeast Asia transshipment/destination port"
+    },
+    {
+      "port_id": "PORT-AEJEA",
+      "port_code": "AEJEA",
+      "name": "Jebel Ali Port",
+      "city": "Dubai",
+      "state_or_region": "Dubai",
+      "country": "UAE",
+      "port_type": "sea",
+      "latitude": 24.9857,
+      "longitude": 55.0273,
+      "supported_cargo_types": [
+        "general_cargo",
+        "electronics",
+        "machinery",
+        "containerized",
+        "automotive"
+      ],
+      "services": [
+        "FCL",
+        "LCL",
+        "transshipment",
+        "customs_clearance",
+        "warehousing"
+      ],
+      "connectivity_tier": "hub",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record for Middle East hub"
+    }
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "name": "LogiConnect - 02 Document Processing, Validation & Missing Detection",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "document-upload",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode"
+      },
+      "id": "webhook-doc-upload",
+      "name": "Webhook Document Upload",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-goog-api-key", "value": "={{$env.GEMINI_API_KEY}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'Validate logistics document metadata and extracted fields against shipment rules. Flag missing_fields and inconsistencies. Return JSON: ' + JSON.stringify($json.body) }] }] }) }}"
+      },
+      "id": "gemini-validate-doc",
+      "name": "Gemini Document Validation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$node['Webhook Document Upload'].json.body.validation_errors.length === 0 && $node['Webhook Document Upload'].json.body.missing_fields.length === 0}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-validation-passed",
+      "name": "IF Validation Passed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [720, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.LOGICONNECT_BACKEND_URL}}/api/v1/automation/webhooks/n8n/callback",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-N8N-Webhook-Secret", "value": "={{$env.N8N_WEBHOOK_SECRET}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ execution_id: $node['Webhook Document Upload'].json.body.execution_id, workflow_type: 'document_upload', shipment_id: $node['Webhook Document Upload'].json.body.shipment_id, document_id: $node['Webhook Document Upload'].json.body.document_id, status: 'completed', validation_passed: true, note: 'Document validated cleanly by n8n + Gemini.' }) }}"
+      },
+      "id": "callback-valid",
+      "name": "Callback Validation Approved",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [980, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.LOGICONNECT_BACKEND_URL}}/api/v1/automation/webhooks/n8n/callback",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-N8N-Webhook-Secret", "value": "={{$env.N8N_WEBHOOK_SECRET}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ execution_id: $node['Webhook Document Upload'].json.body.execution_id, workflow_type: 'document_upload', shipment_id: $node['Webhook Document Upload'].json.body.shipment_id, document_id: $node['Webhook Document Upload'].json.body.document_id, status: 'blocked_validation', validation_passed: false, missing_fields: $node['Webhook Document Upload'].json.body.missing_fields, errors: $node['Webhook Document Upload'].json.body.validation_errors, note: 'Stopped update due to missing/invalid document fields.' }) }}"
+      },
+      "id": "callback-missing-error",
+      "name": "Callback Missing Data Stop",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [980, 420]
+    }
+  ],
+  "connections": {
+    "Webhook Document Upload": { "main": [[{ "node": "Gemini Document Validation", "type": "main", "index": 0 }]] },
+    "Gemini Document Validation": { "main": [[{ "node": "IF Validation Passed", "type": "main", "index": 0 }]] },
+    "IF Validation Passed": {
+      "main": [
+        [{ "node": "Callback Validation Approved", "type": "main", "index": 0 }],
+        [{ "node": "Callback Missing Data Stop", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}

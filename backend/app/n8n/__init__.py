@@ -1,0 +1,47 @@
+"""n8n Cloud AI Automation package for LogiTHON 3.0 / LogiConnect."""
+
+from app.n8n.n8n_schemas import (
+    ApprovalDecisionRequest,
+    DocumentAutomationResponse,
+    DocumentAutomationTriggerRequest,
+    N8nCallbackPayload,
+    N8nErrorCategory,
+    N8nErrorReport,
+    N8nExecutionRecord,
+    N8nExecutionStatus,
+    N8nWorkflowType,
+    ParsedVoiceCommand,
+    ShipmentNotificationTriggerRequest,
+    VoiceCommandRequest,
+    VoiceCommandResponse,
+)
+from app.n8n.n8n_service import (
+    N8nAutomationService,
+    N8nConfig,
+    N8nConfigurationError,
+    N8nWebhookAuthError,
+    N8nWebhookDeliveryError,
+)
+from app.n8n.voice_parser import parse_voice_command_with_gemini
+
+__all__ = [
+    "ApprovalDecisionRequest",
+    "DocumentAutomationResponse",
+    "DocumentAutomationTriggerRequest",
+    "N8nAutomationService",
+    "N8nCallbackPayload",
+    "N8nConfig",
+    "N8nConfigurationError",
+    "N8nErrorCategory",
+    "N8nErrorReport",
+    "N8nExecutionRecord",
+    "N8nExecutionStatus",
+    "N8nWebhookAuthError",
+    "N8nWebhookDeliveryError",
+    "N8nWorkflowType",
+    "ParsedVoiceCommand",
+    "ShipmentNotificationTriggerRequest",
+    "VoiceCommandRequest",
+    "VoiceCommandResponse",
+    "parse_voice_command_with_gemini",
+]

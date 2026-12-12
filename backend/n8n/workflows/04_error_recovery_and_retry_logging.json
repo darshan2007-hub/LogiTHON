@@ -1,0 +1,68 @@
+{
+  "name": "LogiConnect - 04 Error Recovery, Retry & Execution Logging",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "error-notification",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode"
+      },
+      "id": "webhook-error-notif",
+      "name": "Webhook Error Notification",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            { "value1": "={{$json.body.recoverable}}", "value2": true }
+          ]
+        }
+      },
+      "id": "if-recoverable",
+      "name": "IF Recoverable Error",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{$env.OPS_ALERT_EMAIL}}",
+        "subject": "=CRITICAL LogiConnect Automation Alert [{{$json.body.category}}]",
+        "message": "=Shipment: {{$json.body.shipment_id}}\nSummary: {{$json.body.summary}}\nDetail: {{$json.body.detail}}\nSuggested Fix: {{$json.body.suggested_fix}}"
+      },
+      "id": "gmail-ops-alert",
+      "name": "Gmail Ops Error Alert",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [740, 220]
+    },
+    {
+      "parameters": {
+        "operation": "sendTemplate",
+        "recipientPhoneNumber": "={{$env.OPS_WHATSAPP_PHONE}}",
+        "template": "logistics_error_alert"
+      },
+      "id": "whatsapp-ops-alert",
+      "name": "WhatsApp Ops Alert",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [740, 400]
+    }
+  ],
+  "connections": {
+    "Webhook Error Notification": { "main": [[{ "node": "IF Recoverable Error", "type": "main", "index": 0 }]] },
+    "IF Recoverable Error": {
+      "main": [
+        [
+          { "node": "Gmail Ops Error Alert", "type": "main", "index": 0 },
+          { "node": "WhatsApp Ops Alert", "type": "main", "index": 0 }
+        ],
+        [{ "node": "Gmail Ops Error Alert", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}

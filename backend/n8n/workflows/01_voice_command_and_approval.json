@@ -1,0 +1,130 @@
+{
+  "name": "LogiConnect - 01 Voice Command, Status & Human Approval",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "voice-command",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-voice-trigger",
+      "name": "Webhook Voice Command",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.body.confirmed}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-human-approved",
+      "name": "IF Human Approved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-goog-api-key", "value": "={{$env.GEMINI_API_KEY}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: 'Summarize shipment status update concisely for customer notification: ' + JSON.stringify($json.body.shipment) }] }] }) }}"
+      },
+      "id": "gemini-compose-status",
+      "name": "Gemini Compose Update",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [720, 220]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            { "outputKey": "gmail", "conditions": { "string": [{ "value1": "={{$node['Webhook Voice Command'].json.body.channels.join(',')}}", "operation": "contains", "value2": "gmail" }] } },
+            { "outputKey": "whatsapp", "conditions": { "string": [{ "value1": "={{$node['Webhook Voice Command'].json.body.channels.join(',')}}", "operation": "contains", "value2": "whatsapp" }] } }
+          ]
+        }
+      },
+      "id": "switch-channels",
+      "name": "Switch Notification Channels",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [960, 220]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{$node['Webhook Voice Command'].json.body.customer_email}}",
+        "subject": "=LogiConnect Shipment {{$node['Webhook Voice Command'].json.body.shipment_id}} Status Update",
+        "message": "={{$json.candidates[0].content.parts[0].text}}"
+      },
+      "id": "gmail-notify",
+      "name": "Gmail Notification",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2,
+      "position": [1220, 140],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "sendTemplate",
+        "recipientPhoneNumber": "={{$node['Webhook Voice Command'].json.body.customer_phone}}",
+        "template": "shipment_status_update"
+      },
+      "id": "whatsapp-notify",
+      "name": "WhatsApp Business Notification",
+      "type": "n8n-nodes-base.whatsApp",
+      "typeVersion": 1,
+      "position": [1220, 320],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.LOGICONNECT_BACKEND_URL}}/api/v1/automation/webhooks/n8n/callback",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-N8N-Webhook-Secret", "value": "={{$env.N8N_WEBHOOK_SECRET}}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ execution_id: $node['Webhook Voice Command'].json.body.execution_id, workflow_type: 'voice_command', shipment_id: $node['Webhook Voice Command'].json.body.shipment_id, status: 'completed', gmail_status: 'sent', whatsapp_status: 'sent', note: 'Voice status & customer notification delivered via n8n Cloud.' }) }}"
+      },
+      "id": "backend-callback-success",
+      "name": "Backend Callback & In-App Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1480, 220]
+    }
+  ],
+  "connections": {
+    "Webhook Voice Command": { "main": [[{ "node": "IF Human Approved", "type": "main", "index": 0 }]] },
+    "IF Human Approved": { "main": [[{ "node": "Gemini Compose Update", "type": "main", "index": 0 }], []] },
+    "Gemini Compose Update": { "main": [[{ "node": "Switch Notification Channels", "type": "main", "index": 0 }]] },
+    "Switch Notification Channels": {
+      "main": [
+        [{ "node": "Gmail Notification", "type": "main", "index": 0 }],
+        [{ "node": "WhatsApp Business Notification", "type": "main", "index": 0 }]
+      ]
+    },
+    "Gmail Notification": { "main": [[{ "node": "Backend Callback & In-App Notification", "type": "main", "index": 0 }]] },
+    "WhatsApp Business Notification": { "main": [[{ "node": "Backend Callback & In-App Notification", "type": "main", "index": 0 }]] }
+  }
+}

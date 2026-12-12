@@ -1,17 +1,6 @@
 import { Shipment, StakeholderRole } from '../types';
 import { ChatRequestPayload, ChatResponsePayload } from '../types/chatbot';
-import { ensureBackendShipmentSeeded } from './backendApi';
-
-function toBackendRole(role: StakeholderRole): string {
-  switch (role) {
-    case 'customs':
-      return 'customs_broker';
-    case 'shipping_liner':
-      return 'shipping_line';
-    default:
-      return role;
-  }
-}
+import { buildAuthHeaders, ensureBackendShipmentSeeded } from './backendApi';
 
 export class ChatbotApiError extends Error {
   status: number;
@@ -57,11 +46,9 @@ export async function sendChatMessage(
     try {
       return await fetch('/api/v1/chat', {
         method: 'POST',
-        headers: {
+        headers: buildAuthHeaders(actorId, role, {
           'Content-Type': 'application/json',
-          'X-Dev-Actor': actorId,
-          'X-Dev-Role': toBackendRole(role),
-        },
+        }),
         body: JSON.stringify({
           ...(payload.shipment_id ? { shipment_id: payload.shipment_id } : {}),
           question: payload.question,
@@ -114,10 +101,7 @@ export async function downloadAuthorizedDocument(
   role: StakeholderRole
 ): Promise<void> {
   const res = await fetch(downloadUrl, {
-    headers: {
-      'X-Dev-Actor': actorId,
-      'X-Dev-Role': toBackendRole(role),
-    },
+    headers: buildAuthHeaders(actorId, role),
   });
   if (!res.ok) {
     throw await parseErrorResponse(res);

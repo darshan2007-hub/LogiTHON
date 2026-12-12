@@ -35,16 +35,10 @@ import {
   WarehouseOperationRecord,
 } from '../types';
 
-export function toBackendRole(role: StakeholderRole): string {
-  switch (role) {
-    case 'customs':
-      return 'customs_broker';
-    case 'shipping_liner':
-      return 'shipping_line';
-    default:
-      return role;
-  }
-}
+import { toBackendRole } from '../lib/roles';
+import { buildAuthHeaders } from './backendApi';
+
+export { toBackendRole };
 
 const TOKEN_STORAGE_KEY = 'logiconnect_auth_token';
 
@@ -192,7 +186,7 @@ function buildHeaders(
     'X-Dev-Actor': actorId,
     'X-Dev-Role': toBackendRole(role),
     ...extra,
-  };
+  });
 }
 
 async function parseJson<T>(res: Response): Promise<T> {

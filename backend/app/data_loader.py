@@ -29,8 +29,6 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    create_engine,
-    event as sa_event,
     or_,
     select,
     update,
@@ -38,6 +36,14 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from app.config import (
+    DEFAULT_DATA_DIR,
+    create_configured_engine,
+    load_database_settings,
+    normalize_database_url,
+    redact_database_secrets,
+)
 
 from app.schemas import (
     ActivityLogRecord,
@@ -77,8 +83,6 @@ from app.schemas import (
 )
 
 TModel = TypeVar("TModel", bound=BaseModel)
-
-DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
 class DataLoaderError(Exception):
@@ -415,15 +419,21 @@ class LogisticsDataLoader:
         database_url: Optional[str] = None,
         state_dir: Optional[Path | str] = None,
     ) -> None:
-        resolved_backend = (backend or os.getenv("DATA_BACKEND", "json")).strip().lower()
+        settings = load_database_settings()
+        resolved_backend = (backend or settings.data_backend).strip().lower()
         if resolved_backend not in {"json", "sqlite", "postgresql"}:
             raise DataLoaderError(
                 f"Unsupported DATA_BACKEND '{resolved_backend}'. Expected 'json', 'sqlite', or 'postgresql'."
             )
         self.backend: Literal["json", "sqlite", "postgresql"] = resolved_backend  # type: ignore[assignment]
-        self.data_dir = Path(data_dir or os.getenv("DATA_DIR", str(DEFAULT_DATA_DIR)))
-        self.database_url = database_url or os.getenv("DATABASE_URL")
-        resolved_state_dir = state_dir or os.getenv("STATE_DIR")
+        self.data_dir = Path(data_dir or settings.data_dir or str(DEFAULT_DATA_DIR))
+        raw_url = database_url or settings.database_url
+        self.database_url = (
+            normalize_database_url(raw_url, default_sslmode="require")
+            if raw_url
+            else None
+        )
+        resolved_state_dir = state_dir or settings.state_dir
         self.state_dir = Path(resolved_state_dir) if resolved_state_dir else (self.data_dir / "state")
 
         self._json_lock = threading.RLock()
@@ -461,26 +471,15 @@ class LogisticsDataLoader:
                     f"DATABASE_URL is required when DATA_BACKEND='{self.backend}'."
                 )
             try:
-                if self.backend == "sqlite":
-                    self._engine = create_engine(
-                        self.database_url,
-                        pool_pre_ping=True,
-                        connect_args={"timeout": 30, "check_same_thread": False},
-                    )
-
-                    @sa_event.listens_for(self._engine, "connect")
-                    def _configure_sqlite(dbapi_conn, _connection_record) -> None:
-                        cursor = dbapi_conn.cursor()
-                        cursor.execute("PRAGMA journal_mode=WAL")
-                        cursor.execute("PRAGMA foreign_keys=ON")
-                        cursor.close()
-                else:
-                    self._engine = create_engine(self.database_url, pool_pre_ping=True)
-
+                self._engine = create_configured_engine(
+                    self.database_url,
+                    backend=self.backend,  # type: ignore[arg-type]
+                )
                 self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False)
                 Base.metadata.create_all(self._engine)
-            except SQLAlchemyError as exc:
-                raise DataLoaderError(f"Failed to initialize database engine: {exc}") from exc
+            except (SQLAlchemyError, ValueError) as exc:
+                safe_msg = redact_database_secrets(str(exc), self.database_url)
+                raise DataLoaderError(f"Failed to initialize database engine: {safe_msg}") from None
 
     def _state_file(self, name: str) -> Path:
         return self.state_dir / f"{name}.json"

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from dotenv import load_dotenv
 import httpx
 from pydantic import BaseModel, ConfigDict
 
@@ -56,6 +57,13 @@ logger = logging.getLogger(__name__)
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _PHONE_RE = re.compile(r"^\+?[1-9]\d{7,14}$")
 _PLACEHOLDER_MARKERS = ("YOUR_INSTANCE", "YOUR_SECURE_WEBHOOK_SECRET", "example.invalid")
+_BACKEND_ENV_PATH = Path(__file__).resolve().parent.parent.parent / ".env"
+
+
+def _ensure_n8n_env_loaded() -> None:
+    """Load backend/.env once outside pytest runs without overriding existing process env."""
+    if not os.getenv("PYTEST_CURRENT_TEST") and _BACKEND_ENV_PATH.exists():
+        load_dotenv(_BACKEND_ENV_PATH, override=False)
 
 
 class N8nConfigurationError(RuntimeError):
@@ -86,6 +94,7 @@ class N8nConfig(BaseModel):
 
     @classmethod
     def from_env(cls) -> "N8nConfig":
+        _ensure_n8n_env_loaded()
         return cls(
             enabled=os.getenv("N8N_ENABLED", "false").strip().lower() == "true",
             base_url=os.getenv("N8N_BASE_URL", "").strip(),
@@ -1300,3 +1309,56 @@ class N8nAutomationService:
                 idempotency_key=f"rec:{recovered.execution_id}:{next_attempts}",
             )
         return recovered
+
+
+def call_n8n(
+    url: Optional[str],
+    payload: Dict[str, Any],
+    *,
+    timeout_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Non-throwing webhook helper reusing N8nConfig (dotenv-loaded, X-N8N-Webhook-Secret, bounded timeout)."""
+    try:
+        cfg = N8nConfig.from_env()
+        if not cfg.enabled:
+            return {"skipped": True}
+
+        target_url = (url or cfg.shipment_webhook_url or "").strip()
+        if N8nConfig._is_placeholder(target_url) or not (
+            target_url.startswith("https://") or target_url.startswith("http://")
+        ):
+            return {"ok": False, "error": "Invalid or unconfigured n8n webhook URL."}
+        if N8nConfig._is_placeholder(cfg.webhook_secret):
+            return {"ok": False, "error": "N8N_WEBHOOK_SECRET is missing or unconfigured."}
+
+        effective_timeout_ms = timeout_ms if timeout_ms is not None else cfg.timeout_ms
+        timeout_sec = max(1.0, min(float(effective_timeout_ms) / 1000.0, 120.0))
+        headers = {
+            "Content-Type": "application/json",
+            "X-N8N-Webhook-Secret": cfg.webhook_secret,
+        }
+        with httpx.Client(timeout=timeout_sec) as client:
+            resp = client.post(target_url, json=payload, headers=headers)
+
+        if resp.status_code >= 400:
+            return {"ok": False, "error": f"n8n webhook returned HTTP {resp.status_code}."}
+        try:
+            body = resp.json() if resp.content else {"accepted": True}
+        except Exception:
+            body = {"accepted": True}
+        return {"ok": True, "status_code": resp.status_code, "data": body}
+    except httpx.TimeoutException:
+        return {"ok": False, "error": "n8n webhook request timed out."}
+    except Exception as exc:
+        return {"ok": False, "error": f"n8n webhook failed ({type(exc).__name__})."}
+
+
+def dispatch_n8n_nonblocking(url: Optional[str], payload: Dict[str, Any]) -> None:
+    """Fire call_n8n in a background daemon thread without awaiting or raising."""
+    try:
+        if not N8nConfig.from_env().enabled:
+            return
+        thread = threading.Thread(target=call_n8n, args=(url, payload), daemon=True)
+        thread.start()
+    except Exception:
+        return

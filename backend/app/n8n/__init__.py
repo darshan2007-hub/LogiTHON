@@ -21,6 +21,8 @@ from app.n8n.n8n_service import (
     N8nConfigurationError,
     N8nWebhookAuthError,
     N8nWebhookDeliveryError,
+    call_n8n,
+    dispatch_n8n_nonblocking,
 )
 from app.n8n.voice_parser import parse_voice_command_with_gemini
 
@@ -43,5 +45,7 @@ __all__ = [
     "ShipmentNotificationTriggerRequest",
     "VoiceCommandRequest",
     "VoiceCommandResponse",
+    "call_n8n",
+    "dispatch_n8n_nonblocking",
     "parse_voice_command_with_gemini",
 ]

@@ -268,6 +268,37 @@
       "verified": false,
       "data_source": "demo",
       "source_note": "Demo record for Middle East hub"
+    },
+    {
+      "port_id": "PORT-DXB-AIR",
+      "port_code": "DXB",
+      "name": "Dubai International Air Cargo Terminal",
+      "city": "Dubai",
+      "state_or_region": "Dubai",
+      "country": "UAE",
+      "port_type": "air",
+      "latitude": 25.2532,
+      "longitude": 55.3657,
+      "supported_cargo_types": [
+        "general_cargo",
+        "perishables",
+        "pharma",
+        "electronics",
+        "high_value",
+        "fragile",
+        "dangerous_goods"
+      ],
+      "services": [
+        "air_cargo",
+        "express_freight",
+        "customs_clearance",
+        "cold_chain",
+        "security_screening"
+      ],
+      "connectivity_tier": "hub",
+      "verified": false,
+      "data_source": "demo",
+      "source_note": "Demo record for Dubai International Airport Cargo Mega Terminal (DXB)"
     }
   ]
 }

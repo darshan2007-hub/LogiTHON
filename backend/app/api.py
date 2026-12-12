@@ -7,12 +7,26 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, File, Query, Request, Response, UploadFile, status
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +35,21 @@ from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBea
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import __version__
+from app.config import get_settings
+import socketio
+from app.messaging_service import (
+    DirectConversationDetailResponse,
+    DirectConversationSummary,
+    DirectMessageContact,
+    DirectMessageRecord,
+    DirectMessageSendRequest,
+    DirectMessagingService,
+)
+from app.socketio_server import (
+    create_socketio_server,
+    emit_new_message_sync,
+    emit_read_receipt_sync,
+)
 from app.blocker_agent import BlockerAgent
 from app.blocker_service import (
     BlockerService,
@@ -92,9 +121,30 @@ from app.n8n import (
     VoiceCommandResponse,
 )
 from app.ecosystem import (
+    AdminVerificationDecisionRequest,
+    AirBookingRecord,
+    AirBookingRequest,
+    AirBookingUpdateRequest,
+    AuthLoginRequest,
+    AuthRegisterRequest,
+    AuthSessionResponse,
+    CarrierAvailabilityCheckRecord,
+    CarrierAvailabilityCheckRequest,
+    CarrierBookingCreateRequest,
+    CarrierBookingRecord,
+    CarrierScheduleQueryResponse,
     DocumentReviewDecisionRequest,
+    DocumentTemplateId,
+    DocumentTemplatePrefillResponse,
+    DocumentTemplateRenderRequest,
+    DocumentTemplateSummary,
     EcosystemAccessError,
+    EcosystemContainerAllocationRecord,
+    EcosystemContainerAllocationRequest,
+    EcosystemCustomsClearanceRecord,
+    EcosystemCustomsClearanceRequest,
     EcosystemDocumentRecord,
+    EcosystemDocumentType,
     EcosystemDocumentUploadRequest,
     EcosystemNotFoundError,
     EcosystemNotificationRecord,
@@ -102,22 +152,41 @@ from app.ecosystem import (
     EcosystemService,
     EcosystemShipmentCreateRequest,
     EcosystemShipmentRecord,
+    EcosystemShipmentTaskCreateRequest,
+    EcosystemShipmentTaskRecord,
+    EcosystemShipmentTaskUpdateRequest,
     EcosystemValidationError,
+    GroundHandlingOperationRecord,
+    GroundHandlingOperationRequest,
+    IntegrationHealthItem,
+    IntegrationStatusResponse,
     MilestoneDocumentEligibility,
     MilestoneUpdateRequest,
     ProviderAccount,
     ProviderCategory,
     ProviderDirectoryResponse,
     ProviderRegisterRequest,
+    ProviderReviewCreateRequest,
+    ProviderVerificationSubmitRequest,
     QuotationComparisonResponse,
     QuotationCreateRequest,
     QuotationRecord,
+    QuotationReviseRequest,
     ServiceAssignmentRequest,
+    ServiceCategory,
     ServiceRequestCreateRequest,
     ServiceRequestRecord,
     ServiceRequestResponseAction,
     ShipmentCommunicationMessage,
     ShipmentCommunicationRequest,
+    ShipmentTransportMode,
+    UserProfileUpdateRequest,
+    VehicleDetailsConfirmRequest,
+    VehicleDetailsRecord,
+    VehicleDetailsSubmitRequest,
+    VehicleTrackingEventRecord,
+    VehicleTrackingUpdateRequest,
+    VehicleTrackingViewResponse,
     WarehouseOperationRecord,
     WarehouseOperationRequest,
 )
@@ -468,6 +537,13 @@ def get_ecosystem_service(
     return EcosystemService(data_loader=data_loader)
 
 
+def get_messaging_service(
+    data_loader: LogisticsDataLoader = Depends(get_data_loader),
+) -> DirectMessagingService:
+    """Dependency constructing DirectMessagingService backed by PostgreSQL/SQLite/JSON."""
+    return DirectMessagingService(data_loader=data_loader)
+
+
 def get_authenticated_source_agent(
     request: Request,
     _internal_token: Optional[str] = Depends(_internal_token_scheme),
@@ -541,6 +617,28 @@ def _normalize_stakeholder_role(raw_role: Union[StakeholderRole, str]) -> Stakeh
         raise ValueError(f"Unsupported stakeholder role '{raw_role}'. Supported: {supported}.") from exc
 
 
+_DEV_EPHEMERAL_USER_SECRET: Optional[str] = None
+
+
+def _get_effective_user_auth_secret(explicit_secret: Optional[str] = None) -> str:
+    """Resolve HMAC signing secret from explicit arg, env var, .env settings, or dev fallback."""
+    global _DEV_EPHEMERAL_USER_SECRET
+    if explicit_secret is not None:
+        return explicit_secret.strip()
+    env_secret = os.getenv("USER_AUTH_SECRET", "").strip()
+    if env_secret:
+        return env_secret
+    settings_secret = (get_settings().USER_AUTH_SECRET or "").strip()
+    if settings_secret:
+        return settings_secret
+    app_env = os.getenv("APP_ENV", get_settings().APP_ENV or "development").strip().lower()
+    if app_env == "development":
+        if _DEV_EPHEMERAL_USER_SECRET is None:
+            _DEV_EPHEMERAL_USER_SECRET = secrets.token_urlsafe(32)
+        return _DEV_EPHEMERAL_USER_SECRET
+    return ""
+
+
 def create_signed_user_token(
     user_id: str,
     *,
@@ -549,7 +647,7 @@ def create_signed_user_token(
     ttl_seconds: int = 3600,
 ) -> str:
     """Create an HMAC-SHA256 signed end-user bearer token (separate from internal agent auth)."""
-    signing_secret = (secret if secret is not None else os.getenv("USER_AUTH_SECRET", "")).strip()
+    signing_secret = _get_effective_user_auth_secret(secret)
     if not signing_secret:
         raise ValueError("USER_AUTH_SECRET is required to sign end-user authentication tokens.")
     clean_user = user_id.strip()
@@ -576,7 +674,7 @@ def verify_signed_user_token(
     secret: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Verify an HMAC-SHA256 signed end-user bearer token and return validated claims."""
-    signing_secret = (secret if secret is not None else os.getenv("USER_AUTH_SECRET", "")).strip()
+    signing_secret = _get_effective_user_auth_secret(secret)
     if not signing_secret:
         raise UnauthenticatedAgentError("End-user bearer token authentication is not configured.")
 
@@ -782,6 +880,9 @@ _OPERATIONAL_WRITE_ROLES = frozenset(
         StakeholderRole.SHIPPING_LINE,
         StakeholderRole.TRANSPORTER,
         StakeholderRole.WAREHOUSE,
+        StakeholderRole.AIRLINE,
+        StakeholderRole.GROUND_HANDLER,
+        StakeholderRole.DESTINATION_AGENT,
     }
 )
 _DOCUMENT_REVIEW_ROLES = _TASK_CREATOR_ROLES
@@ -868,7 +969,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=_parse_cors_origins(),
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -3068,6 +3169,53 @@ def create_app() -> FastAPI:
             shipment_id=payload.shipmentId,
         )
 
+    @application.post(
+        "/api/v1/auth/register",
+        response_model=AuthSessionResponse,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Authentication"],
+        summary="Register a new LogiConnect stakeholder organization account",
+    )
+    def auth_register(
+        payload: AuthRegisterRequest,
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> AuthSessionResponse:
+        user_pub, provider = ecosystem_service.register_user(payload)
+        token: Optional[str] = None
+        if _get_effective_user_auth_secret():
+            token = create_signed_user_token(user_id=user_pub.user_id, role=user_pub.role)
+        return AuthSessionResponse(user=user_pub, provider=provider, token=token)
+
+    @application.post(
+        "/api/v1/auth/login",
+        response_model=AuthSessionResponse,
+        tags=["Authentication"],
+        summary="Authenticate a registered LogiConnect stakeholder account",
+    )
+    def auth_login(
+        payload: AuthLoginRequest,
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> AuthSessionResponse:
+        user_pub, provider = ecosystem_service.authenticate_user(payload)
+        token: Optional[str] = None
+        if _get_effective_user_auth_secret():
+            token = create_signed_user_token(user_id=user_pub.user_id, role=user_pub.role)
+        return AuthSessionResponse(user=user_pub, provider=provider, token=token)
+
+    @application.put(
+        "/api/v1/auth/profile",
+        response_model=AuthSessionResponse,
+        tags=["Authentication"],
+        summary="Update the authenticated stakeholder company profile and capabilities",
+    )
+    def auth_update_profile(
+        payload: UserProfileUpdateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> AuthSessionResponse:
+        user_pub, provider = ecosystem_service.update_user_profile(actor_ctx.actor_id, payload)
+        return AuthSessionResponse(user=user_pub, provider=provider, token=None)
+
     # ------------------------------------------------------------------
     # Multi-Provider Logistics Ecosystem Endpoints (/api/v1/ecosystem/*)
     # ------------------------------------------------------------------
@@ -3086,6 +3234,11 @@ def create_app() -> FastAPI:
         cargo_type: Optional[str] = Query(default=None),
         origin: Optional[str] = Query(default=None),
         destination: Optional[str] = Query(default=None),
+        transport_mode: Optional[str] = Query(default=None),
+        weight_kg: Optional[float] = Query(default=None),
+        vehicle_type: Optional[str] = Query(default=None),
+        special_handling: Optional[str] = Query(default=None),
+        service_category: Optional[ServiceCategory] = Query(default=None),
         ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
     ) -> ProviderDirectoryResponse:
         return ecosystem_service.list_providers(
@@ -3097,7 +3250,32 @@ def create_app() -> FastAPI:
             cargo_type=cargo_type,
             origin=origin,
             destination=destination,
+            transport_mode=transport_mode,
+            weight_kg=weight_kg,
+            vehicle_type=vehicle_type,
+            special_handling=special_handling,
+            service_category=service_category,
         )
+
+    @application.post(
+        "/api/v1/ecosystem/demo-providers/seed",
+        tags=["Ecosystem", "Demo"],
+        summary="Idempotently load static DEMO provider dataset in development/demo mode only",
+    )
+    def seed_demo_providers_endpoint(
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> Dict[str, Any]:
+        return ecosystem_service.seed_demo_providers()
+
+    @application.delete(
+        "/api/v1/ecosystem/demo-providers",
+        tags=["Ecosystem", "Demo"],
+        summary="Remove ONLY static demo providers while preserving genuine registered providers",
+    )
+    def clear_demo_providers_endpoint(
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> Dict[str, Any]:
+        return ecosystem_service.clear_demo_providers()
 
     @application.post(
         "/api/v1/ecosystem/providers/register",
@@ -3111,6 +3289,26 @@ def create_app() -> FastAPI:
         ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
     ) -> ProviderAccount:
         return ecosystem_service.register_provider(payload)
+
+    @application.post(
+        "/api/v1/ecosystem/providers/{provider_id}/reviews",
+        response_model=ProviderAccount,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Submit a verified customer/partner review for a logistics service provider",
+    )
+    def create_provider_review(
+        provider_id: str,
+        payload: ProviderReviewCreateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ProviderAccount:
+        return ecosystem_service.add_provider_review(
+            provider_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
 
     @application.get(
         "/api/v1/ecosystem/overview",
@@ -3342,6 +3540,70 @@ def create_app() -> FastAPI:
         )
 
     @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/documents/upload",
+        response_model=EcosystemDocumentRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Multipart binary file upload for an ecosystem shipment document",
+    )
+    async def upload_ecosystem_document_binary(
+        shipment_id: str,
+        file: UploadFile = File(...),
+        document_type: EcosystemDocumentType = Form(...),
+        summary: str = Form(default=""),
+        shared_categories_json: Optional[str] = Form(default=None),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemDocumentRecord:
+        data = await file.read()
+        shared_categories: Optional[List[ProviderCategory]] = None
+        if shared_categories_json:
+            try:
+                parsed = json.loads(shared_categories_json)
+                if isinstance(parsed, list):
+                    shared_categories = [ProviderCategory(c) for c in parsed]
+            except Exception as exc:
+                raise EcosystemValidationError(f"Invalid shared_categories_json: {exc}") from exc
+        return ecosystem_service.upload_document_binary(
+            shipment_id,
+            document_type=document_type,
+            file_name=file.filename or "document.pdf",
+            content_type=file.content_type,
+            data=data,
+            summary=summary,
+            shared_categories=shared_categories,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/documents/{document_id}/download",
+        tags=["Ecosystem"],
+        summary="Download stored binary bytes for an authorized ecosystem document",
+    )
+    def download_ecosystem_document(
+        document_id: str,
+        inline: bool = Query(default=False),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> Response:
+        doc, content = ecosystem_service.get_document_download(
+            document_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+        safe_name = safe_content_disposition_filename(doc.file_name)
+        disposition = "inline" if inline else "attachment"
+        return Response(
+            content=content,
+            media_type=doc.mime_type or "application/octet-stream",
+            headers={
+                "Content-Disposition": f'{disposition}; filename="{safe_name}"; filename*=UTF-8\'\'{quote(doc.file_name)}',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @application.post(
         "/api/v1/ecosystem/documents/{document_id}/review",
         response_model=EcosystemDocumentRecord,
         tags=["Ecosystem"],
@@ -3360,6 +3622,86 @@ def create_app() -> FastAPI:
             actor_role=actor_ctx.role.value if actor_ctx.role else None,
         )
 
+    @application.get(
+        "/api/v1/ecosystem/document-templates",
+        response_model=List[DocumentTemplateSummary],
+        tags=["Ecosystem"],
+        summary="List official document templates permitted for the authenticated user role",
+    )
+    def list_ecosystem_document_templates(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> List[DocumentTemplateSummary]:
+        return ecosystem_service.list_document_templates(
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/shipments/{shipment_id}/document-templates/{template_id}/prefill",
+        response_model=DocumentTemplatePrefillResponse,
+        tags=["Ecosystem"],
+        summary="Auto-populate template fields from shipment, booking, and quotation data",
+    )
+    def prefill_ecosystem_document_template(
+        shipment_id: str,
+        template_id: DocumentTemplateId,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> DocumentTemplatePrefillResponse:
+        return ecosystem_service.get_document_template_prefill(
+            shipment_id,
+            template_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/document-templates/{template_id}/preview-pdf",
+        tags=["Ecosystem"],
+        summary="Render a live PDF preview of the populated template without saving",
+    )
+    def preview_ecosystem_document_template(
+        shipment_id: str,
+        template_id: DocumentTemplateId,
+        payload: DocumentTemplateRenderRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> Response:
+        pdf_bytes = ecosystem_service.preview_document_from_template(
+            shipment_id,
+            template_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/document-templates/{template_id}/generate",
+        response_model=EcosystemDocumentRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Generate final PDF from template and persist into secure document storage",
+    )
+    def generate_ecosystem_document_from_template(
+        shipment_id: str,
+        template_id: DocumentTemplateId,
+        payload: DocumentTemplateRenderRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemDocumentRecord:
+        return ecosystem_service.generate_document_from_template(
+            shipment_id,
+            template_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
     @application.post(
         "/api/v1/ecosystem/warehouse/operations",
         response_model=WarehouseOperationRecord,
@@ -3373,6 +3715,61 @@ def create_app() -> FastAPI:
         ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
     ) -> WarehouseOperationRecord:
         return ecosystem_service.record_warehouse_operation(
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/air-bookings",
+        response_model=AirBookingRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Create an airline cargo space & flight booking request (AIR_FREIGHT only)",
+    )
+    def create_ecosystem_air_booking(
+        payload: AirBookingRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> AirBookingRecord:
+        return ecosystem_service.create_air_booking(
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/air-bookings/{air_booking_id}",
+        response_model=AirBookingRecord,
+        tags=["Ecosystem"],
+        summary="Update airline booking confirmation, flight schedule, or AWB/MAWB/HAWB numbers",
+    )
+    def update_ecosystem_air_booking(
+        air_booking_id: str,
+        payload: AirBookingUpdateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> AirBookingRecord:
+        return ecosystem_service.update_air_booking(
+            air_booking_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/ground-handling",
+        response_model=GroundHandlingOperationRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Record air cargo terminal acceptance, security screening, loading, or release",
+    )
+    def record_ecosystem_ground_handling(
+        payload: GroundHandlingOperationRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> GroundHandlingOperationRecord:
+        return ecosystem_service.record_ground_handling(
             payload,
             actor_user_id=actor_ctx.actor_id,
             actor_role=actor_ctx.role.value if actor_ctx.role else None,
@@ -3431,7 +3828,558 @@ def create_app() -> FastAPI:
             actor_user_id=actor_ctx.actor_id,
         )
 
+    @application.post(
+        "/api/v1/ecosystem/quotations/{quotation_id}/revise",
+        response_model=QuotationRecord,
+        tags=["Ecosystem"],
+        summary="Revise an existing quotation with updated itemized pricing or carrier info",
+    )
+    def revise_ecosystem_quotation(
+        quotation_id: str,
+        payload: QuotationReviseRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> QuotationRecord:
+        return ecosystem_service.revise_quotation(
+            quotation_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/quotations/{quotation_id}/reject",
+        response_model=QuotationRecord,
+        tags=["Ecosystem"],
+        summary="Reject an itemized quotation",
+    )
+    def reject_ecosystem_quotation(
+        quotation_id: str,
+        reason: str = Query(default=""),
+        body: Optional[Dict[str, Any]] = Body(default=None),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> QuotationRecord:
+        resolved_reason = (body or {}).get("reason", reason) if body else reason
+        return ecosystem_service.reject_quotation(
+            quotation_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+            reason=str(resolved_reason or ""),
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/shipments/{shipment_id}/carrier-schedules",
+        response_model=CarrierScheduleQueryResponse,
+        tags=["Ecosystem"],
+        summary="Query carrier schedule status and recorded availability checks for a shipment",
+    )
+    def get_ecosystem_carrier_schedules(
+        shipment_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> CarrierScheduleQueryResponse:
+        return ecosystem_service.list_carrier_schedules_for_shipment(
+            shipment_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/shipments/{shipment_id}/availability",
+        response_model=List[CarrierAvailabilityCheckRecord],
+        tags=["Ecosystem"],
+        summary="List carrier logistics availability checks for a shipment",
+    )
+    def list_ecosystem_availability_checks(
+        shipment_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> List[CarrierAvailabilityCheckRecord]:
+        return ecosystem_service.list_availability_checks(
+            shipment_id,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/availability",
+        response_model=CarrierAvailabilityCheckRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Record sea shipping line or airline availability check with explicit source and timestamp",
+    )
+    def record_ecosystem_availability_check(
+        shipment_id: str,
+        payload: CarrierAvailabilityCheckRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> CarrierAvailabilityCheckRecord:
+        return ecosystem_service.record_availability_check(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/carrier-booking",
+        response_model=CarrierBookingRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Confirm or record sea shipping line or airline carrier booking",
+    )
+    def save_ecosystem_carrier_booking(
+        shipment_id: str,
+        payload: CarrierBookingCreateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> CarrierBookingRecord:
+        return ecosystem_service.save_carrier_booking(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/vehicle",
+        response_model=VehicleDetailsRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Transporter submits vehicle registration, driver, and route details for Forwarder verification",
+    )
+    def submit_ecosystem_vehicle_details(
+        shipment_id: str,
+        payload: VehicleDetailsSubmitRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> VehicleDetailsRecord:
+        return ecosystem_service.submit_vehicle_details(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/vehicle/confirm",
+        response_model=VehicleDetailsRecord,
+        tags=["Ecosystem"],
+        summary="Freight Forwarder verifies vehicle details and shares tracking with Exporter",
+    )
+    def confirm_ecosystem_vehicle_details(
+        shipment_id: str,
+        payload: VehicleDetailsConfirmRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> VehicleDetailsRecord:
+        return ecosystem_service.confirm_vehicle_details(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/vehicle/tracking",
+        response_model=VehicleTrackingEventRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem"],
+        summary="Record authorized manual or GPS API vehicle tracking status update",
+    )
+    def record_ecosystem_vehicle_tracking(
+        shipment_id: str,
+        payload: VehicleTrackingUpdateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> VehicleTrackingEventRecord:
+        return ecosystem_service.record_vehicle_tracking_event(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/ecosystem/vehicles/{vehicle_number}/tracking",
+        response_model=VehicleTrackingViewResponse,
+        tags=["Ecosystem"],
+        summary="Fetch role-authorized vehicle tracking view and status timeline by registration number",
+    )
+    def get_ecosystem_vehicle_tracking(
+        vehicle_number: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> VehicleTrackingViewResponse:
+        return ecosystem_service.get_vehicle_tracking(
+            vehicle_number,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    # ------------------------------------------------------------------
+    # Provider Verification, Admin Review, Legacy Operations & Health (Phases 3, 5, 8)
+    # ------------------------------------------------------------------
+    @application.get(
+        "/api/v1/ecosystem/providers/me",
+        response_model=ProviderAccount,
+        tags=["Ecosystem", "Verification"],
+        summary="Get the authenticated service provider profile and verification status",
+    )
+    def get_my_ecosystem_provider(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ProviderAccount:
+        return ecosystem_service.get_my_provider_profile(actor_user_id=actor_ctx.actor_id)
+
+    @application.post(
+        "/api/v1/ecosystem/providers/me/verification",
+        response_model=ProviderAccount,
+        tags=["Ecosystem", "Verification"],
+        summary="Submit business registration, tax ID, and compliance references for Admin verification",
+    )
+    def submit_my_provider_verification(
+        payload: ProviderVerificationSubmitRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ProviderAccount:
+        return ecosystem_service.submit_provider_verification(
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/admin/providers",
+        response_model=List[ProviderAccount],
+        tags=["Admin", "Verification"],
+        summary="List service providers for Admin verification review",
+    )
+    def admin_list_providers(
+        status_filter: Optional[str] = Query(default=None),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> List[ProviderAccount]:
+        return ecosystem_service.admin_list_providers(
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+            status_filter=status_filter,
+        )
+
+    @application.post(
+        "/api/v1/admin/providers/{provider_id}/verify",
+        response_model=ProviderAccount,
+        tags=["Admin", "Verification"],
+        summary="Approve or reject a service provider verification submission (Admin only)",
+    )
+    def admin_verify_provider(
+        provider_id: str,
+        payload: AdminVerificationDecisionRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> ProviderAccount:
+        return ecosystem_service.admin_verify_provider(
+            provider_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/customs-clearance",
+        response_model=EcosystemCustomsClearanceRecord,
+        tags=["Ecosystem", "Customs"],
+        summary="Save or update Customs Clearance declaration and LEO status for a shipment",
+    )
+    def save_ecosystem_customs_clearance(
+        shipment_id: str,
+        payload: EcosystemCustomsClearanceRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemCustomsClearanceRecord:
+        return ecosystem_service.save_customs_clearance(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/containers",
+        response_model=EcosystemContainerAllocationRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem", "ShippingLine"],
+        summary="Allocate or update Shipping Line container & gate-in status for a shipment",
+    )
+    def save_ecosystem_container_allocation(
+        shipment_id: str,
+        payload: EcosystemContainerAllocationRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemContainerAllocationRecord:
+        return ecosystem_service.save_container_allocation(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.post(
+        "/api/v1/ecosystem/shipments/{shipment_id}/tasks",
+        response_model=EcosystemShipmentTaskRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Ecosystem", "Tasks"],
+        summary="Create a persistent collaborative task on a shipment",
+    )
+    def create_ecosystem_shipment_task(
+        shipment_id: str,
+        payload: EcosystemShipmentTaskCreateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemShipmentTaskRecord:
+        return ecosystem_service.create_shipment_task(
+            shipment_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.patch(
+        "/api/v1/ecosystem/tasks/{task_id}",
+        response_model=EcosystemShipmentTaskRecord,
+        tags=["Ecosystem", "Tasks"],
+        summary="Update status or details of a persistent shipment task",
+    )
+    def update_ecosystem_shipment_task(
+        task_id: str,
+        payload: EcosystemShipmentTaskUpdateRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        ecosystem_service: EcosystemService = Depends(get_ecosystem_service),
+    ) -> EcosystemShipmentTaskRecord:
+        return ecosystem_service.update_shipment_task(
+            task_id,
+            payload,
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+
+    @application.get(
+        "/api/v1/integrations/status",
+        response_model=IntegrationStatusResponse,
+        tags=["System"],
+        summary="Honest integration readiness report for database, document storage, AI, automation, and external feeds",
+    )
+    def get_integration_status(
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    ) -> IntegrationStatusResponse:
+        db_backend = getattr(data_loader, "backend", "json")
+        s3_bucket = os.getenv("S3_BUCKET", "").strip()
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        n8n_url = (
+            os.getenv("N8N_BASE_URL", "").strip()
+            or os.getenv("N8N_SHIPMENT_WEBHOOK_URL", "").strip()
+            or os.getenv("N8N_DOCUMENT_WEBHOOK_URL", "").strip()
+        )
+        smtp_host = os.getenv("SMTP_HOST", "").strip()
+        items = [
+            IntegrationHealthItem(
+                name="Database Persistence",
+                category="database",
+                status="connected" if db_backend in {"postgresql", "sqlite"} else "manual_fallback",
+                mode=db_backend,
+                details=(
+                    f"Active relational ORM persistence via '{db_backend}'."
+                    if db_backend in {"postgresql", "sqlite"}
+                    else "Running on local JSON file store."
+                ),
+            ),
+            IntegrationHealthItem(
+                name="Binary Document Storage",
+                category="storage",
+                status="connected",
+                mode="s3" if s3_bucket else "local_filesystem",
+                details=(
+                    f"AWS S3 compatible adapter configured for bucket '{s3_bucket}'."
+                    if s3_bucket
+                    else "Stored securely on local filesystem under storage/documents with SHA-256 checksums."
+                ),
+            ),
+            IntegrationHealthItem(
+                name="Google Gemini AI Assistant",
+                category="ai_assistant",
+                status="connected" if gemini_key else "not_configured",
+                mode="gemini_api" if gemini_key else "unconfigured",
+                details=(
+                    "GEMINI_API_KEY configured in backend environment."
+                    if gemini_key
+                    else "GEMINI_API_KEY missing; AI chatbot returns deterministic tool fallback."
+                ),
+            ),
+            IntegrationHealthItem(
+                name="n8n Cloud Workflows",
+                category="automation",
+                status="configured_unverified" if n8n_url else "not_configured",
+                mode="webhook" if n8n_url else "unconfigured",
+                details=(
+                    "n8n Cloud webhook URLs configured via backend env."
+                    if n8n_url
+                    else "N8N_BASE_URL not configured."
+                ),
+            ),
+            IntegrationHealthItem(
+                name="Ocean Carrier / AIS Vessel Feed",
+                category="carrier_api",
+                status="manual_fallback",
+                mode="manual_entry",
+                details="External DCSA / AIS vessel schedule API is not connected; authorized carrier & forwarder manual entry active.",
+            ),
+            IntegrationHealthItem(
+                name="Airline IATA ONE Record / Cargo iQ",
+                category="airline_api",
+                status="manual_fallback",
+                mode="manual_entry",
+                details="Live airline flight status & AWB API is not connected; manual booking & tracking updates active.",
+            ),
+            IntegrationHealthItem(
+                name="Fleet GPS Telematics",
+                category="gps_api",
+                status="manual_fallback",
+                mode="manual_entry",
+                details="External vehicle GPS hardware feed not integrated; Transporter milestone status updates active.",
+            ),
+            IntegrationHealthItem(
+                name="Email / WhatsApp Notifications",
+                category="messaging",
+                status="configured_unverified" if smtp_host else "not_configured",
+                mode="smtp" if smtp_host else "in_app_only",
+                details=(
+                    f"SMTP relay configured ({smtp_host})."
+                    if smtp_host
+                    else "External SMTP/WhatsApp gateway not configured; in-app workspace notifications active."
+                ),
+            ),
+        ]
+        return IntegrationStatusResponse(
+            overall_status="operational",
+            integrations=items,
+        )
+
+    @application.websocket("/ws/ecosystem")
+    async def ecosystem_websocket(websocket: WebSocket) -> None:
+        await websocket.accept()
+        try:
+            await websocket.send_json({"type": "connected", "channel": "ecosystem"})
+            while True:
+                msg = await websocket.receive_text()
+                await websocket.send_json({"type": "pong", "echo": msg[:64]})
+        except WebSocketDisconnect:
+            return
+
+    sio = create_socketio_server(
+        verify_token_fn=verify_signed_user_token,
+        get_messaging_service_fn=lambda: DirectMessagingService(data_loader=get_data_loader()),
+    )
+    application.state.sio = sio
+
+    @application.get(
+        "/api/v1/messages/contacts",
+        response_model=List[DirectMessageContact],
+        tags=["Messaging"],
+        summary="Search and list authorized registered stakeholders for direct messaging",
+    )
+    def list_direct_message_contacts(
+        search: str = Query(default=""),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        messaging_service: DirectMessagingService = Depends(get_messaging_service),
+    ) -> List[DirectMessageContact]:
+        return messaging_service.list_authorized_contacts(
+            actor_user_id=actor_ctx.actor_id,
+            actor_role=actor_ctx.role.value if actor_ctx.role else None,
+            search=search,
+        )
+
+    @application.get(
+        "/api/v1/messages/conversations",
+        response_model=List[DirectConversationSummary],
+        tags=["Messaging"],
+        summary="List private direct conversations for the authenticated stakeholder",
+    )
+    def list_direct_conversations(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        messaging_service: DirectMessagingService = Depends(get_messaging_service),
+    ) -> List[DirectConversationSummary]:
+        return messaging_service.list_conversations(actor_user_id=actor_ctx.actor_id)
+
+    @application.get(
+        "/api/v1/messages/conversations/{conversation_id}",
+        response_model=DirectConversationDetailResponse,
+        tags=["Messaging"],
+        summary="Get private direct messages for an authorized conversation",
+    )
+    def get_direct_conversation(
+        conversation_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        messaging_service: DirectMessagingService = Depends(get_messaging_service),
+    ) -> DirectConversationDetailResponse:
+        return messaging_service.get_conversation_messages(
+            conversation_id,
+            actor_user_id=actor_ctx.actor_id,
+        )
+
+    @application.post(
+        "/api/v1/messages/send",
+        response_model=DirectMessageRecord,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Messaging"],
+        summary="Send a direct message and broadcast in real time via Socket.IO",
+    )
+    def send_direct_message(
+        payload: DirectMessageSendRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        messaging_service: DirectMessagingService = Depends(get_messaging_service),
+    ) -> DirectMessageRecord:
+        msg = messaging_service.send_message(
+            payload,
+            sender_user_id=actor_ctx.actor_id,
+            sender_role=actor_ctx.role.value if actor_ctx.role else None,
+        )
+        unread = messaging_service.get_unread_count(actor_user_id=msg.recipient_user_id)
+        emit_new_message_sync(getattr(application.state, "sio", None), msg, unread)
+        return msg
+
+    @application.post(
+        "/api/v1/messages/conversations/{conversation_id}/read",
+        tags=["Messaging"],
+        summary="Mark unread messages in a conversation as read and emit read receipts",
+    )
+    def mark_direct_conversation_read(
+        conversation_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        messaging_service: DirectMessagingService = Depends(get_messaging_service),
+    ) -> Dict[str, Any]:
+        receipt = messaging_service.mark_conversation_read(
+            conversation_id,
+            actor_user_id=actor_ctx.actor_id,
+        )
+        unread = messaging_service.get_unread_count(actor_user_id=actor_ctx.actor_id)
+        emit_read_receipt_sync(getattr(application.state, "sio", None), receipt, unread)
+        return {**receipt, "unread_count": unread}
+
+    @application.get(
+        "/api/v1/messages/unread-count",
+        tags=["Messaging"],
+        summary="Get total unread direct message count for the authenticated user",
+    )
+    def get_direct_unread_count(
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        messaging_service: DirectMessagingService = Depends(get_messaging_service),
+    ) -> Dict[str, int]:
+        return {
+            "unread_count": messaging_service.get_unread_count(actor_user_id=actor_ctx.actor_id)
+        }
+
     return application
 
 
-app = create_app()
+fastapi_app = create_app()
+app = socketio.ASGIApp(fastapi_app.state.sio, other_asgi_app=fastapi_app)

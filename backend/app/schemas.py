@@ -40,8 +40,6 @@ class PartnerServiceType(str, Enum):
     ORIGIN_CUSTOMS_BROKER = "origin_customs_broker"
     DESTINATION_CUSTOMS_BROKER = "destination_customs_broker"
     TRANSPORTER = "transporter"
-    SHIPPING_LINE = "shipping_line"
-    WAREHOUSE = "warehouse"
 
 
 class DataSourceType(str, Enum):
@@ -1655,7 +1653,11 @@ class StakeholderRole(str, Enum):
     SHIPPING_LINE = "shipping_line"
     TRANSPORTER = "transporter"
     WAREHOUSE = "warehouse"
+    AIRLINE = "airline"
+    GROUND_HANDLER = "ground_handler"
+    DESTINATION_AGENT = "destination_agent"
     IMPORTER = "importer"
+    ADMIN = "admin"
 
 
 class UpdateCategory(str, Enum):

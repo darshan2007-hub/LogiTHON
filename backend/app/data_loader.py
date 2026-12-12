@@ -30,6 +30,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    delete as sa_delete,
     event as sa_event,
     or_,
     select,
@@ -39,6 +40,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from app.config import AppSettings, create_postgres_engine, sanitize_db_error
 from app.schemas import (
     ActivityLogRecord,
     AgentEvent,
@@ -398,6 +400,125 @@ class WorkflowOutboxORM(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
 
 
+class EcosystemUserORM(Base):
+    __tablename__ = "ecosystem_users"
+
+    user_id = Column(String(64), primary_key=True, index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    role = Column(String(64), nullable=False, index=True)
+    organization_name = Column(String(255), nullable=False)
+    sort_order = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class EcosystemProviderORM(Base):
+    __tablename__ = "ecosystem_providers"
+
+    provider_id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(String(64), nullable=False, index=True)
+    role = Column(String(64), nullable=False, index=True)
+    category = Column(String(64), nullable=False, index=True)
+    verification_status = Column(String(32), nullable=False, index=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class EcosystemShipmentORM(Base):
+    __tablename__ = "ecosystem_shipments"
+
+    shipment_id = Column(String(64), primary_key=True, index=True)
+    exporter_user_id = Column(String(64), nullable=False, index=True)
+    transport_mode = Column(String(32), nullable=False, index=True)
+    current_milestone = Column(String(64), nullable=False, index=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class EcosystemDocumentORM(Base):
+    __tablename__ = "ecosystem_documents"
+
+    doc_id = Column(String(64), primary_key=True, index=True)
+    shipment_id = Column(String(64), nullable=False, index=True)
+    doc_type = Column(String(64), nullable=False, index=True)
+    status = Column(String(32), nullable=False, index=True)
+    uploaded_by_user_id = Column(String(64), nullable=False, index=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class EcosystemTaskORM(Base):
+    __tablename__ = "ecosystem_tasks"
+
+    task_id = Column(String(64), primary_key=True, index=True)
+    shipment_id = Column(String(64), nullable=False, index=True)
+    assigned_role = Column(String(64), nullable=False, index=True)
+    status = Column(String(32), nullable=False, index=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class EcosystemActivityORM(Base):
+    __tablename__ = "ecosystem_activity"
+
+    activity_id = Column(String(64), primary_key=True, index=True)
+    shipment_id = Column(String(64), nullable=False, index=True)
+    actor_user_id = Column(String(64), nullable=False, index=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class EcosystemRecordORM(Base):
+    __tablename__ = "ecosystem_records"
+    __table_args__ = (
+        UniqueConstraint("entity_type", "record_id", name="uq_ecosystem_entity_record"),
+    )
+
+    row_id = Column(String(128), primary_key=True)
+    entity_type = Column(String(64), nullable=False, index=True)
+    record_id = Column(String(64), nullable=False, index=True)
+    shipment_id = Column(String(64), nullable=True, index=True)
+    sort_order = Column(Integer, nullable=False, default=0)
+    payload = Column(JSON, nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class DirectConversationORM(Base):
+    __tablename__ = "direct_conversations"
+
+    conversation_id = Column(String(64), primary_key=True, index=True)
+    pair_key = Column(String(140), unique=True, nullable=False, index=True)
+    participant_a_id = Column(String(64), nullable=False, index=True)
+    participant_b_id = Column(String(64), nullable=False, index=True)
+    shipment_id = Column(String(64), nullable=True, index=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class DirectMessageORM(Base):
+    __tablename__ = "direct_messages"
+
+    message_id = Column(String(64), primary_key=True, index=True)
+    conversation_id = Column(
+        String(64),
+        ForeignKey("direct_conversations.conversation_id"),
+        nullable=False,
+        index=True,
+    )
+    sender_user_id = Column(String(64), nullable=False, index=True)
+    recipient_user_id = Column(String(64), nullable=False, index=True)
+    shipment_id = Column(String(64), nullable=True, index=True)
+    body = Column(Text, nullable=False)
+    is_read = Column(Boolean, nullable=False, default=False, index=True)
+    read_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)
+
+
 class LogisticsDataLoader:
     """Unified repository for ports, routes, partners, plans, collaborations, activities, tasks, and events.
 
@@ -415,15 +536,21 @@ class LogisticsDataLoader:
         database_url: Optional[str] = None,
         state_dir: Optional[Path | str] = None,
     ) -> None:
-        resolved_backend = (backend or os.getenv("DATA_BACKEND", "json")).strip().lower()
+        settings = AppSettings()
+        resolved_backend = (backend or os.getenv("DATA_BACKEND") or settings.DATA_BACKEND or "json").strip().lower()
         if resolved_backend not in {"json", "sqlite", "postgresql"}:
             raise DataLoaderError(
                 f"Unsupported DATA_BACKEND '{resolved_backend}'. Expected 'json', 'sqlite', or 'postgresql'."
             )
         self.backend: Literal["json", "sqlite", "postgresql"] = resolved_backend  # type: ignore[assignment]
-        self.data_dir = Path(data_dir or os.getenv("DATA_DIR", str(DEFAULT_DATA_DIR)))
-        self.database_url = database_url or os.getenv("DATABASE_URL")
-        resolved_state_dir = state_dir or os.getenv("STATE_DIR")
+        self.data_dir = Path(data_dir or os.getenv("DATA_DIR") or settings.DATA_DIR or str(DEFAULT_DATA_DIR))
+        if database_url is not None:
+            self.database_url = database_url
+        elif "DATABASE_URL" in os.environ:
+            self.database_url = os.getenv("DATABASE_URL") or None
+        else:
+            self.database_url = settings.DATABASE_URL
+        resolved_state_dir = state_dir or os.getenv("STATE_DIR") or settings.STATE_DIR
         self.state_dir = Path(resolved_state_dir) if resolved_state_dir else (self.data_dir / "state")
 
         self._json_lock = threading.RLock()
@@ -475,12 +602,13 @@ class LogisticsDataLoader:
                         cursor.execute("PRAGMA foreign_keys=ON")
                         cursor.close()
                 else:
-                    self._engine = create_engine(self.database_url, pool_pre_ping=True)
+                    self._engine = create_postgres_engine(self.database_url)
 
                 self._session_factory = sessionmaker(bind=self._engine, expire_on_commit=False)
                 Base.metadata.create_all(self._engine)
-            except SQLAlchemyError as exc:
-                raise DataLoaderError(f"Failed to initialize database engine: {exc}") from exc
+            except Exception as exc:
+                safe_detail = sanitize_db_error(exc, self.database_url)
+                raise DataLoaderError(f"Failed to initialize database engine: {safe_detail}") from exc
 
     def _state_file(self, name: str) -> Path:
         return self.state_dir / f"{name}.json"
@@ -3856,4 +3984,275 @@ class LogisticsDataLoader:
         except SQLAlchemyError as exc:
             raise DataLoaderError(
                 f"Failed to list outbox records: {exc}"
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # Multi-Provider Ecosystem Relational ORM Persistence (Phase 2)
+    # ------------------------------------------------------------------
+    _ECOSYSTEM_COLLECTION_KEY_FIELDS: Dict[str, Tuple[str, Optional[str]]] = {
+        "service_requests": ("request_id", "shipment_id"),
+        "quotations": ("quotation_id", "shipment_id"),
+        "warehouse_operations": ("operation_id", "shipment_id"),
+        "air_bookings": ("air_booking_id", "shipment_id"),
+        "ground_handling_operations": ("handling_id", "shipment_id"),
+        "availability_checks": ("check_id", "shipment_id"),
+        "carrier_bookings": ("booking_id", "shipment_id"),
+        "vehicles": ("vehicle_id", "shipment_id"),
+        "vehicle_tracking_events": ("event_id", "shipment_id"),
+        "messages": ("message_id", "shipment_id"),
+        "notifications": ("notification_id", "shipment_id"),
+        "customs_clearances": ("clearance_id", "shipment_id"),
+        "container_allocations": ("container_id", "shipment_id"),
+    }
+
+    @staticmethod
+    def _empty_ecosystem_state_dict() -> Dict[str, List[Dict[str, Any]]]:
+        return {
+            "users": [],
+            "providers": [],
+            "shipments": [],
+            "service_requests": [],
+            "quotations": [],
+            "documents": [],
+            "warehouse_operations": [],
+            "air_bookings": [],
+            "ground_handling_operations": [],
+            "availability_checks": [],
+            "carrier_bookings": [],
+            "vehicles": [],
+            "vehicle_tracking_events": [],
+            "messages": [],
+            "notifications": [],
+            "activity": [],
+            "customs_clearances": [],
+            "container_allocations": [],
+            "shipment_tasks": [],
+        }
+
+    def load_ecosystem_state_dict(
+        self,
+        fallback_json_path: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Load persisted ecosystem entities from relational ORM tables.
+
+        If all ecosystem tables are completely empty and a non-empty fallback JSON
+        snapshot exists, performs a safe one-time non-destructive import into the
+        database without modifying or deleting the JSON file.
+        """
+        if self._session_factory is None:
+            raise DataLoaderError("Database session factory is not initialized for ecosystem persistence.")
+        session_factory = self._session_factory
+        try:
+            with session_factory() as session:
+                users = [
+                    dict(r.payload)
+                    for r in session.scalars(
+                        select(EcosystemUserORM).order_by(EcosystemUserORM.sort_order.asc())
+                    ).all()
+                ]
+                providers = [
+                    dict(r.payload)
+                    for r in session.scalars(
+                        select(EcosystemProviderORM).order_by(EcosystemProviderORM.sort_order.asc())
+                    ).all()
+                ]
+                shipments = [
+                    dict(r.payload)
+                    for r in session.scalars(
+                        select(EcosystemShipmentORM).order_by(EcosystemShipmentORM.sort_order.asc())
+                    ).all()
+                ]
+                documents = [
+                    dict(r.payload)
+                    for r in session.scalars(
+                        select(EcosystemDocumentORM).order_by(EcosystemDocumentORM.sort_order.asc())
+                    ).all()
+                ]
+                tasks = [
+                    dict(r.payload)
+                    for r in session.scalars(
+                        select(EcosystemTaskORM).order_by(EcosystemTaskORM.sort_order.asc())
+                    ).all()
+                ]
+                activity = [
+                    dict(r.payload)
+                    for r in session.scalars(
+                        select(EcosystemActivityORM).order_by(EcosystemActivityORM.sort_order.asc())
+                    ).all()
+                ]
+                other_rows = session.scalars(
+                    select(EcosystemRecordORM).order_by(EcosystemRecordORM.sort_order.asc())
+                ).all()
+
+            has_any_db_rows = any(
+                (users, providers, shipments, documents, tasks, activity, other_rows)
+            )
+            if not has_any_db_rows and fallback_json_path is not None and fallback_json_path.exists():
+                try:
+                    raw = json.loads(fallback_json_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        has_json_content = any(
+                            isinstance(raw.get(k), list) and len(raw.get(k)) > 0
+                            for k in self._empty_ecosystem_state_dict()
+                        )
+                        if has_json_content:
+                            normalized = self._empty_ecosystem_state_dict()
+                            for k in normalized:
+                                if isinstance(raw.get(k), list):
+                                    normalized[k] = raw[k]
+                            self.save_ecosystem_state_dict(normalized)
+                            return normalized
+                except Exception:
+                    pass
+
+            state = self._empty_ecosystem_state_dict()
+            state["users"] = users
+            state["providers"] = providers
+            state["shipments"] = shipments
+            state["documents"] = documents
+            state["shipment_tasks"] = tasks
+            state["activity"] = activity
+            for row in other_rows:
+                if row.entity_type in state:
+                    state[row.entity_type].append(dict(row.payload))
+            return state
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to load ecosystem state from database: {sanitize_db_error(exc)}"
+            ) from exc
+
+    def save_ecosystem_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Persist the full ecosystem state atomically to ORM tables."""
+        if self._session_factory is None:
+            raise DataLoaderError("Database session factory is not initialized for ecosystem persistence.")
+        session_factory = self._session_factory
+        now = datetime.now(timezone.utc)
+
+        def _parse_dt(val: Any) -> datetime:
+            if isinstance(val, datetime):
+                return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+            if isinstance(val, str) and val.strip():
+                try:
+                    parsed = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    pass
+            return now
+
+        try:
+            with session_factory() as session:
+                for model in (
+                    EcosystemRecordORM,
+                    EcosystemActivityORM,
+                    EcosystemTaskORM,
+                    EcosystemDocumentORM,
+                    EcosystemShipmentORM,
+                    EcosystemProviderORM,
+                    EcosystemUserORM,
+                ):
+                    session.execute(sa_delete(model))
+
+                for idx, item in enumerate(state_dict.get("users") or []):
+                    session.add(
+                        EcosystemUserORM(
+                            user_id=str(item["user_id"]),
+                            email=str(item["email"]).lower(),
+                            role=str(item["role"]),
+                            organization_name=str(item.get("company") or item.get("organization_name") or ""),
+                            sort_order=idx,
+                            payload=item,
+                            updated_at=_parse_dt(item.get("created_at")),
+                        )
+                    )
+
+                for idx, item in enumerate(state_dict.get("providers") or []):
+                    session.add(
+                        EcosystemProviderORM(
+                            provider_id=str(item["provider_id"]),
+                            user_id=str(item["user_id"]),
+                            role=str(item["role"]),
+                            category=str(item["category"]),
+                            verification_status=str(item.get("verification_status") or "pending_verification"),
+                            sort_order=idx,
+                            payload=item,
+                            updated_at=_parse_dt(item.get("created_at")),
+                        )
+                    )
+
+                for idx, item in enumerate(state_dict.get("shipments") or []):
+                    session.add(
+                        EcosystemShipmentORM(
+                            shipment_id=str(item["shipment_id"]),
+                            exporter_user_id=str(item.get("exporter_id") or item.get("exporter_user_id") or ""),
+                            transport_mode=str(item.get("transport_mode") or "SEA_FREIGHT"),
+                            current_milestone=str(item.get("current_milestone") or ""),
+                            sort_order=idx,
+                            payload=item,
+                            updated_at=_parse_dt(item.get("updated_at") or item.get("created_at")),
+                        )
+                    )
+
+                for idx, item in enumerate(state_dict.get("documents") or []):
+                    session.add(
+                        EcosystemDocumentORM(
+                            doc_id=str(item.get("document_id") or item.get("doc_id") or f"DOC-{idx}"),
+                            shipment_id=str(item["shipment_id"]),
+                            doc_type=str(item.get("document_type") or item.get("doc_type") or ""),
+                            status=str(item["status"]),
+                            uploaded_by_user_id=str(item["uploaded_by_user_id"]),
+                            sort_order=idx,
+                            payload=item,
+                            updated_at=_parse_dt(item.get("uploaded_at")),
+                        )
+                    )
+
+                for idx, item in enumerate(state_dict.get("shipment_tasks") or []):
+                    session.add(
+                        EcosystemTaskORM(
+                            task_id=str(item["task_id"]),
+                            shipment_id=str(item["shipment_id"]),
+                            assigned_role=str(item.get("assigned_role") or ""),
+                            status=str(item.get("status") or "PENDING"),
+                            sort_order=idx,
+                            payload=item,
+                            updated_at=_parse_dt(item.get("updated_at") or item.get("created_at")),
+                        )
+                    )
+
+                for idx, item in enumerate(state_dict.get("activity") or []):
+                    session.add(
+                        EcosystemActivityORM(
+                            activity_id=str(item["activity_id"]),
+                            shipment_id=str(item["shipment_id"]),
+                            actor_user_id=str(item.get("actor_user_id") or ""),
+                            sort_order=idx,
+                            payload=item,
+                            created_at=_parse_dt(item.get("created_at") or item.get("timestamp")),
+                        )
+                    )
+
+                for entity_type, (id_key, ship_key) in self._ECOSYSTEM_COLLECTION_KEY_FIELDS.items():
+                    for idx, item in enumerate(state_dict.get(entity_type) or []):
+                        rec_id = str(item.get(id_key) or f"{entity_type}-{idx}")
+                        ship_id = str(item[ship_key]) if ship_key and item.get(ship_key) else None
+                        session.add(
+                            EcosystemRecordORM(
+                                row_id=f"{entity_type}:{rec_id}",
+                                entity_type=entity_type,
+                                record_id=rec_id,
+                                shipment_id=ship_id,
+                                sort_order=idx,
+                                payload=item,
+                                updated_at=_parse_dt(
+                                    item.get("updated_at")
+                                    or item.get("timestamp")
+                                    or item.get("created_at")
+                                ),
+                            )
+                        )
+
+                session.commit()
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(
+                f"Failed to save ecosystem state to database: {sanitize_db_error(exc)}"
             ) from exc

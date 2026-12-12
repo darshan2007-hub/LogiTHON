@@ -343,10 +343,10 @@ def evaluate_workflow_dag(
 # 4. Deterministic 10-Year Historical Seed Generator (2017 - 2026)
 # ---------------------------------------------------------------------------
 
-def _generate_historical_shipments() -> List[Dict[str, Any]]:
-    """Generate ~440 deterministic historical India->Germany shipments across 2017-2026."""
+def build_demo_historical_shipments() -> List[Dict[str, Any]]:
+    """Generate deterministic historical India->Germany sample shipments for explicit dev seeding only."""
     rng = random.Random(20260418)
-    now = datetime(2026, 12, 11, 16, 30, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     records: List[Dict[str, Any]] = []
 
     counter = 100
@@ -496,7 +496,12 @@ def _generate_historical_shipments() -> List[Dict[str, Any]]:
     return records
 
 
-HISTORICAL_SHIPMENTS_CACHE: List[Dict[str, Any]] = _generate_historical_shipments()
+def _build_shipment_generator_helper():
+    pass
+
+
+# Runtime analytics starts completely clean with zero synthetic historical shipments.
+HISTORICAL_SHIPMENTS_CACHE: List[Dict[str, Any]] = []
 
 
 # ---------------------------------------------------------------------------
@@ -547,9 +552,14 @@ def _bucket_key_and_label(dt: datetime, granularity: str) -> Tuple[str, str]:
     return key, key
 
 
-def compute_history_analytics(req: HistoryAnalyticsRequest) -> Dict[str, Any]:
-    """Compute time-bucketed metrics, IQR anomalies, EMA, BAI, Rework Rate, and live DAG eval."""
-    now = datetime(2026, 12, 11, 23, 59, 59, tzinfo=timezone.utc)
+def compute_history_analytics(
+    req: HistoryAnalyticsRequest,
+    *,
+    shipments_source: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Compute time-bucketed metrics, IQR anomalies, EMA, BAI, Rework Rate from actual shipments."""
+    now = datetime.now(timezone.utc)
+    source_records = shipments_source if shipments_source is not None else HISTORICAL_SHIPMENTS_CACHE
 
     # Resolve [start_dt, end_dt] window
     if req.mode == "day":
@@ -589,7 +599,7 @@ def compute_history_analytics(req: HistoryAnalyticsRequest) -> Dict[str, Any]:
     # Filter shipments in date range
     window_shipments = [
         s
-        for s in HISTORICAL_SHIPMENTS_CACHE
+        for s in source_records
         if start_dt <= datetime.fromisoformat(s["completionDate"]) <= end_dt
     ]
 
@@ -687,7 +697,7 @@ def compute_history_analytics(req: HistoryAnalyticsRequest) -> Dict[str, Any]:
     overall_bai = {
         r: round((overall_role_delay[r] / overall_delay_sum * 100.0), 1)
         if overall_delay_sum > 0
-        else 25.0
+        else 0.0
         for r in STAKEHOLDER_ROLES
     }
 
@@ -695,15 +705,15 @@ def compute_history_analytics(req: HistoryAnalyticsRequest) -> Dict[str, Any]:
     doc_funnel = [
         {"status": "Approved (v1 Clean)", "count": max(total_docs - total_rework, 0)},
         {"status": "Revised (v2/v3 -> Approved)", "count": total_rework},
-        {"status": "In Review / Uploaded", "count": max(1, int(total_count * 0.08))},
+        {"status": "In Review / Uploaded", "count": 0 if total_count == 0 else max(0, int(total_count * 0.08))},
         {"status": "Missing / Rejected Alerts", "count": sum(len(s["resolvedBlockers"]) for s in active_cohort)},
     ]
 
-    # Evaluate Live / Selected Shipment DAG + CPM + Reverse-BFS
+    # Evaluate Selected Shipment DAG + CPM + Reverse-BFS (no fake default shipment)
     selected_shp = None
     if req.shipmentId:
         selected_shp = next(
-            (s for s in HISTORICAL_SHIPMENTS_CACHE if s["shipmentId"] == req.shipmentId),
+            (s for s in source_records if s["shipmentId"] == req.shipmentId),
             None,
         )
 
@@ -725,28 +735,11 @@ def compute_history_analytics(req: HistoryAnalyticsRequest) -> Dict[str, Any]:
         # Preserve historical resolved blockers on replay
         dag_eval["historicalResolvedBlockers"] = selected_shp["resolvedBlockers"]
     else:
-        # Live active workspace sample showing Kahn unlock + Critical Path + Reverse-BFS Blocker
         dag_eval = evaluate_workflow_dag(
-            stages_state={
-                "STG-1": {"status": "COMPLETED", "durationHours": 5.5},
-                "STG-2": {"status": "COMPLETED", "durationHours": 14.0},
-                "STG-3": {"status": "COMPLETED", "durationHours": 11.5},
-                "STG-4": {"status": "ACTIVE", "durationHours": 22.0, "overdueHours": 0.0},
-                "STG-5": {"status": "LOCKED", "durationHours": 20.0, "overdueHours": 4.5},
-                "STG-6": {"status": "LOCKED", "durationHours": 18.0},
-            },
-            document_statuses={
-                "Booking Confirmation": "APPROVED",
-                "Commercial Invoice": "APPROVED",
-                "Packing List": "APPROVED",
-                "Transport Receipt": "UPLOADED",
-                "Certificate of Origin": "REJECTED",
-                "Customs Declaration": "MISSING",
-                "Bill of Lading": "MISSING",
-                "VGM Declaration": "MISSING",
-            },
-            hours_to_cutoff=30.0,
-            shipment_id="EXP-2026-0418",
+            stages_state={},
+            document_statuses={},
+            hours_to_cutoff=36.0,
+            shipment_id="",
         )
 
     return {

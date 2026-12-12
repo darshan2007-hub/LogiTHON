@@ -215,6 +215,83 @@ class LocalFilesystemDocumentStorage(DocumentStorageBackend):
             target.unlink()
 
 
+class S3DocumentStorageBackend(DocumentStorageBackend):
+    """Optional S3-compatible binary storage backend (only used when S3_BUCKET is configured)."""
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        prefix: str = "documents/",
+        region_name: Optional[str] = None,
+        endpoint_url: Optional[str] = None,
+    ) -> None:
+        if not bucket.strip():
+            raise StorageAccessError("S3_BUCKET cannot be empty when using S3DocumentStorageBackend.")
+        self.bucket = bucket.strip()
+        clean_prefix = prefix.strip().lstrip("/")
+        if clean_prefix and not clean_prefix.endswith("/"):
+            clean_prefix += "/"
+        self.prefix = clean_prefix
+        try:
+            import boto3  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise StorageAccessError(
+                "boto3 package is required when S3_BUCKET is configured."
+            ) from exc
+        kwargs: Dict[str, str] = {}
+        if region_name:
+            kwargs["region_name"] = region_name
+        if endpoint_url:
+            kwargs["endpoint_url"] = endpoint_url
+        self._client = boto3.client("s3", **kwargs)
+
+    def _object_key(self, storage_key: str) -> str:
+        clean = storage_key.replace("\\", "/").lstrip("/")
+        if not clean or ".." in Path(clean).parts or "\x00" in clean:
+            raise StorageAccessError("Invalid S3 storage key.")
+        return f"{self.prefix}{clean}"
+
+    def save_bytes(self, storage_key: str, data: bytes) -> None:
+        try:
+            self._client.put_object(Bucket=self.bucket, Key=self._object_key(storage_key), Body=data)
+        except Exception as exc:
+            raise StorageAccessError("Failed to upload binary file to S3-compatible bucket.") from exc
+
+    def read_bytes(self, storage_key: str) -> bytes:
+        try:
+            resp = self._client.get_object(Bucket=self.bucket, Key=self._object_key(storage_key))
+            return resp["Body"].read()
+        except Exception as exc:
+            raise StorageAccessError("Failed to read document binary from S3-compatible bucket.") from exc
+
+    def exists(self, storage_key: str) -> bool:
+        try:
+            self._client.head_object(Bucket=self.bucket, Key=self._object_key(storage_key))
+            return True
+        except Exception:
+            return False
+
+    def delete(self, storage_key: str) -> None:
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=self._object_key(storage_key))
+        except Exception as exc:
+            raise StorageAccessError("Failed to delete document binary from S3-compatible bucket.") from exc
+
+
+def create_default_document_storage(base_dir: Optional[Path | str] = None) -> DocumentStorageBackend:
+    """Return S3 storage when S3_BUCKET is configured, else local filesystem storage."""
+    bucket = os.getenv("S3_BUCKET", "").strip()
+    if bucket:
+        return S3DocumentStorageBackend(
+            bucket=bucket,
+            prefix=os.getenv("S3_PREFIX", "documents/"),
+            region_name=os.getenv("AWS_REGION", "").strip() or None,
+            endpoint_url=os.getenv("S3_ENDPOINT_URL", "").strip() or None,
+        )
+    return LocalFilesystemDocumentStorage(base_dir=base_dir)
+
+
 @dataclass(frozen=True)
 class ValidatedUpload:
     """Validated file metadata and safe internal storage key (before saving)."""

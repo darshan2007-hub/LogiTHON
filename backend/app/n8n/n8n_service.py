@@ -132,6 +132,56 @@ class N8nConfig(BaseModel):
         return url
 
 
+def dispatch_n8n_webhook_payload(
+    *,
+    workflow_type: N8nWorkflowType,
+    payload: Dict[str, Any],
+    idempotency_key: str,
+    http_client: Optional[httpx.Client] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+    """Send authenticated JSON payload to configured n8n Cloud webhook URL."""
+    cfg = N8nConfig.from_env()
+    try:
+        target_url = cfg.validate_for_dispatch(workflow_type)
+    except N8nConfigurationError as exc:
+        return False, None, str(exc)
+
+    body_bytes = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
+    signature = (
+        "sha256="
+        + hmac.new(cfg.webhook_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "X-N8N-Webhook-Secret": cfg.webhook_secret,
+        "X-Webhook-Signature": signature,
+        "X-Idempotency-Key": idempotency_key,
+    }
+
+    try:
+        if http_client is not None:
+            resp = http_client.post(target_url, content=body_bytes, headers=headers)
+        else:
+            with httpx.Client(timeout=cfg.timeout_seconds) as client:
+                resp = client.post(target_url, content=body_bytes, headers=headers)
+
+        if resp.status_code >= 400:
+            return (
+                False,
+                None,
+                f"n8n Cloud webhook returned HTTP {resp.status_code}.",
+            )
+        try:
+            resp_json = resp.json() if resp.content else {"accepted": True}
+        except Exception:
+            resp_json = {"accepted": True, "raw_status": resp.status_code}
+        return True, resp_json, None
+    except httpx.TimeoutException:
+        return False, None, f"n8n Cloud webhook timed out after {cfg.timeout_seconds}s."
+    except httpx.HTTPError as exc:
+        return False, None, f"n8n Cloud network error ({type(exc).__name__})."
+
+
 class N8nAutomationService:
     """Orchestrates authenticated n8n Cloud webhooks, Gemini voice commands, validation & recovery."""
 
@@ -366,46 +416,12 @@ class N8nAutomationService:
         idempotency_key: str,
     ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
         """Send authenticated JSON payload to configured n8n Cloud webhook URL."""
-        cfg = N8nConfig.from_env()
-        try:
-            target_url = cfg.validate_for_dispatch(workflow_type)
-        except N8nConfigurationError as exc:
-            return False, None, str(exc)
-
-        body_bytes = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
-        signature = (
-            "sha256="
-            + hmac.new(cfg.webhook_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+        return dispatch_n8n_webhook_payload(
+            workflow_type=workflow_type,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            http_client=self._http_client,
         )
-        headers = {
-            "Content-Type": "application/json",
-            "X-N8N-Webhook-Secret": cfg.webhook_secret,
-            "X-Webhook-Signature": signature,
-            "X-Idempotency-Key": idempotency_key,
-        }
-
-        try:
-            if self._http_client is not None:
-                resp = self._http_client.post(target_url, content=body_bytes, headers=headers)
-            else:
-                with httpx.Client(timeout=cfg.timeout_seconds) as client:
-                    resp = client.post(target_url, content=body_bytes, headers=headers)
-
-            if resp.status_code >= 400:
-                return (
-                    False,
-                    None,
-                    f"n8n Cloud webhook returned HTTP {resp.status_code}.",
-                )
-            try:
-                resp_json = resp.json() if resp.content else {"accepted": True}
-            except Exception:
-                resp_json = {"accepted": True, "raw_status": resp.status_code}
-            return True, resp_json, None
-        except httpx.TimeoutException:
-            return False, None, f"n8n Cloud webhook timed out after {cfg.timeout_seconds}s."
-        except httpx.HTTPError as exc:
-            return False, None, f"n8n Cloud network error ({type(exc).__name__})."
 
     def _trigger_error_workflow(
         self,

@@ -32,8 +32,8 @@ def test_json_backend_loads_records_and_dataframes() -> None:
     routes = loader.load_routes()
     partners = loader.load_partners()
 
-    assert len(ports) == 9
-    assert len(routes) == 6
+    assert len(ports) == 10
+    assert len(routes) == 7
     assert len(partners) == 9
 
     ports_df = loader.get_ports_df()
@@ -41,9 +41,9 @@ def test_json_backend_loads_records_and_dataframes() -> None:
     partners_df = loader.get_partners_df()
 
     assert isinstance(ports_df, pd.DataFrame)
-    assert len(ports_df) == 9
+    assert len(ports_df) == 10
     assert {"port_id", "port_code", "port_type", "country"}.issubset(ports_df.columns)
-    assert len(routes_df) == 6
+    assert len(routes_df) == 7
     assert len(partners_df) == 9
 
 
@@ -91,9 +91,9 @@ def test_sqlite_backend_seeding_plan_and_collaboration_persistence(tmp_path: Pat
     )
 
     counts = loader.seed_database_from_json()
-    assert counts == {"ports": 9, "routes": 6, "partners": 9}
-    assert len(loader.load_ports(force_reload=True)) == 9
-    assert len(loader.load_routes(force_reload=True)) == 6
+    assert counts == {"ports": 10, "routes": 7, "partners": 9}
+    assert len(loader.load_ports(force_reload=True)) == 10
+    assert len(loader.load_routes(force_reload=True)) == 7
     assert len(loader.load_partners(force_reload=True)) == 9
 
     sample_plan = LogisticsPlanResponse(

@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.api import create_app, create_signed_user_token, get_data_loader
 from app.data_loader import LogisticsDataLoader
+from app.ecosystem import EcosystemService
 
 
 def _auth(user_id: str, role: str) -> Dict[str, str]:
@@ -19,6 +20,7 @@ def _auth(user_id: str, role: str) -> Dict[str, str]:
 def _build_client(tmp_path: Path, monkeypatch) -> TestClient:
     monkeypatch.setenv("USER_AUTH_SECRET", "ecosystem-test-secret-0123456789abcdef")
     loader = LogisticsDataLoader(state_dir=tmp_path / "state")
+    EcosystemService(data_loader=loader).seed_demo_state()
     app = create_app()
     app.dependency_overrides[get_data_loader] = lambda: loader
     return TestClient(app)

@@ -101,12 +101,12 @@ def test_ports_partners_and_routes_catalog_endpoints() -> None:
     ports_resp = client.get("/api/v1/ports")
     assert ports_resp.status_code == 200
     ports_body = ports_resp.json()
-    assert ports_body["count"] == 9
+    assert ports_body["count"] == 10
     assert ports_body["data_source"] == "demo"
 
     air_ports_resp = client.get("/api/v1/ports?port_type=air")
     assert air_ports_resp.status_code == 200
-    assert air_ports_resp.json()["count"] == 2
+    assert air_ports_resp.json()["count"] == 3
 
     partners_resp = client.get("/api/v1/partners")
     assert partners_resp.status_code == 200
@@ -119,7 +119,7 @@ def test_ports_partners_and_routes_catalog_endpoints() -> None:
     routes_resp = client.get("/api/v1/routes")
     assert routes_resp.status_code == 200
     routes_body = routes_resp.json()
-    assert routes_body["count"] == 6
+    assert routes_body["count"] == 7
     assert routes_body["has_verified_schedules"] is False
     assert all(r["estimated_transit_days_min"] is None for r in routes_body["records"])
 

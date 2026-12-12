@@ -112,6 +112,24 @@
       "notes": "Demo direct air freight corridor from Chennai Airport to Singapore Changi; transit time and flight schedule omitted (unverified).",
       "verified": false,
       "data_source": "demo"
+    },
+    {
+      "route_id": "RTE-MAA-DXB-AIR-01",
+      "origin_port_id": "PORT-MAA-AIR",
+      "destination_port_id": "PORT-DXB-AIR",
+      "origin_port_code": "MAA",
+      "destination_port_code": "DXB",
+      "mode": "air",
+      "route_type": "direct",
+      "transshipment_port_ids": [],
+      "transshipment_ports": [],
+      "transshipment_count": 0,
+      "estimated_transit_days_min": null,
+      "estimated_transit_days_max": null,
+      "service_frequency": null,
+      "notes": "Demo direct air cargo corridor from Chennai Airport (MAA) to Dubai International Cargo Mega Terminal (DXB); schedule omitted (unverified).",
+      "verified": false,
+      "data_source": "demo"
     }
   ]
 }

@@ -46,11 +46,15 @@ import {
   WorkflowAnalysisResult,
 } from '../../services/workflowAnalyticsClient';
 
+import { useApp } from '../../context/AppContext';
+
 type PresetId = 'day' | 'week' | 'month' | 'year' | '1y' | '3y' | '5y' | '10y';
 type ViewLayout = 'split' | '3d_focus' | 'charts_only';
 
+const todayIso = new Date().toISOString().slice(0, 10);
+
 const PRESETS: Array<{ id: PresetId; label: string; req: HistoryAnalyticsRequest }> = [
-  { id: 'day', label: 'Today (Day)', req: { mode: 'day', specificDate: '2026-12-11', yearSpan: 1 } },
+  { id: 'day', label: 'Today (Day)', req: { mode: 'day', specificDate: todayIso, yearSpan: 1 } },
   { id: 'week', label: 'This Week', req: { mode: 'week', yearSpan: 1 } },
   { id: 'month', label: 'This Month', req: { mode: 'month', yearSpan: 1 } },
   { id: 'year', label: 'This Year', req: { mode: 'year', yearSpan: 1 } },
@@ -75,6 +79,7 @@ const DOC_BADGE_CLASS: Record<DocApprovalState, string> = {
 };
 
 export const AnalyticsDashboardPage: React.FC = () => {
+  const { shipments } = useApp();
   const [darkMode, setDarkMode] = useState<boolean>(true);
   const [viewLayout, setViewLayout] = useState<ViewLayout>('split');
 
@@ -84,9 +89,9 @@ export const AnalyticsDashboardPage: React.FC = () => {
     mode: 'multi_year',
     yearSpan: 1,
   });
-  const [specificDate, setSpecificDate] = useState<string>('2026-12-11');
-  const [customStart, setCustomStart] = useState<string>('2025-01-01');
-  const [customEnd, setCustomEnd] = useState<string>('2026-12-11');
+  const [specificDate, setSpecificDate] = useState<string>(todayIso);
+  const [customStart, setCustomStart] = useState<string>(todayIso);
+  const [customEnd, setCustomEnd] = useState<string>(todayIso);
   const [yearSpanSelect, setYearSpanSelect] = useState<number>(1);
   const [bucketFilter, setBucketFilter] = useState<string | null>(null);
 
@@ -131,10 +136,11 @@ export const AnalyticsDashboardPage: React.FC = () => {
   }, [requestState, bucketFilter, loadAnalytics, drawerShipment?.shipmentId]);
 
   // Evaluate interactive DAG whenever live doc/stage controls change (unless viewing a historical replay)
+  const activeShipmentRef = shipments[0]?.reference ?? '';
   useEffect(() => {
     if (drawerShipment) return;
     let cancelled = false;
-    evaluateWorkflowDagApi('EXP-2026-0418', hoursToCutoff, stagesState, docStatuses).then(
+    evaluateWorkflowDagApi(activeShipmentRef, hoursToCutoff, stagesState, docStatuses).then(
       (res) => {
         if (!cancelled) setLiveWorkflow(res);
       }
@@ -142,7 +148,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [docStatuses, stagesState, hoursToCutoff, drawerShipment]);
+  }, [activeShipmentRef, docStatuses, stagesState, hoursToCutoff, drawerShipment]);
 
   const handlePresetClick = (preset: (typeof PRESETS)[number]) => {
     setActivePreset(preset.id);
@@ -963,7 +969,12 @@ export const AnalyticsDashboardPage: React.FC = () => {
             {loading && <span className="text-xs text-[#D94E28]">Updating cohort...</span>}
           </div>
 
-          <div className="overflow-x-auto">
+          {(data?.shipments ?? []).length === 0 ? (
+            <div className={`rounded border border-dashed p-8 text-center text-xs ${theme.subCard} ${theme.muted}`}>
+              No completed shipments recorded yet. Completed shipments and milestone durations will appear here once transactions are processed.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className={`border-b text-[11px] uppercase ${theme.muted} border-slate-700/40`}>
                 <tr>
@@ -1027,6 +1038,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
               </tbody>
             </table>
           </div>
+          )}
         </div>
       </div>
 

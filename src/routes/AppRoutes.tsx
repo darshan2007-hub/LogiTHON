@@ -17,6 +17,11 @@ import { CustomsDashboard } from '../pages/dashboard/CustomsDashboard';
 import { LinerDashboard } from '../pages/dashboard/LinerDashboard';
 import { WarehouseDashboard } from '../pages/warehouse/WarehouseDashboard';
 import { WarehouseOperationsPage } from '../pages/warehouse/WarehouseOperationsPage';
+import { AirlineDashboard } from '../pages/air/AirlineDashboard';
+import { AirlineBookingsPage } from '../pages/air/AirlineBookingsPage';
+import { GroundHandlerDashboard } from '../pages/air/GroundHandlerDashboard';
+import { GroundHandlingOpsPage } from '../pages/air/GroundHandlingOpsPage';
+import { DestinationConsigneeDashboard } from '../pages/air/DestinationConsigneeDashboard';
 import { ServiceProviderDirectoryPage } from '../pages/directory/ServiceProviderDirectoryPage';
 import { ServiceRequestsPage } from '../pages/marketplace/ServiceRequestsPage';
 import { QuotationComparisonPage } from '../pages/marketplace/QuotationComparisonPage';
@@ -35,12 +40,14 @@ import { DocumentCentrePage } from '../pages/documents/DocumentCentrePage';
 import { DocumentReviewPage } from '../pages/documents/DocumentReviewPage';
 import { TasksPage } from '../pages/tasks/TasksPage';
 import { CollaborationPage } from '../pages/collaboration/CollaborationPage';
+import { MessagesPage } from '../pages/messages/MessagesPage';
 import { TimelinePage } from '../pages/monitoring/TimelinePage';
 import { AlertsCentrePage } from '../pages/monitoring/AlertsCentrePage';
 import { AnalyticsDashboardPage } from '../pages/analytics/AnalyticsDashboardPage';
 import { SettingsPage } from '../pages/settings/SettingsPage';
+import { VehicleTrackingPage } from '../pages/tracking/VehicleTrackingPage';
+import { AdminVerificationPage } from '../pages/admin/AdminVerificationPage';
 import { StakeholderRole } from '../types';
-import { StakeholderId } from '../data/shipmentData';
 
 gsap.registerPlugin(ScrollTrigger);
 
@@ -51,15 +58,11 @@ const ROLE_DASHBOARD_PATHS: Record<StakeholderRole, string> = {
   customs: '/dashboard/customs',
   shipping_liner: '/dashboard/liner',
   warehouse: '/dashboard/warehouse',
-};
-
-const STAKEHOLDER_MAP: Record<StakeholderId, StakeholderRole> = {
-  exporter: 'exporter',
-  forwarder: 'freight_forwarder',
-  transporter: 'transporter',
-  customs: 'customs',
-  shipping_line: 'shipping_liner',
-  warehouse: 'warehouse',
+  airline: '/dashboard/airline',
+  ground_handler: '/dashboard/ground-handler',
+  destination_agent: '/dashboard/destination',
+  importer: '/dashboard/destination',
+  admin: '/admin/verification',
 };
 
 const IntroJourneyRoute: React.FC = () => {
@@ -119,17 +122,15 @@ const IntroJourneyRoute: React.FC = () => {
 };
 
 const LoginRoute: React.FC = () => {
-  const { isAuthenticated, user, login } = useApp();
+  const { isAuthenticated, user } = useApp();
   const navigate = useNavigate();
 
   if (isAuthenticated) {
     return <Navigate to={ROLE_DASHBOARD_PATHS[user.role]} replace />;
   }
 
-  const handleLoginSuccess = (roleId: StakeholderId, email: string) => {
-    const mappedRole = STAKEHOLDER_MAP[roleId];
-    login(email, mappedRole);
-    navigate(ROLE_DASHBOARD_PATHS[mappedRole], { replace: true });
+  const handleLoginSuccess = (role: StakeholderRole) => {
+    navigate(ROLE_DASHBOARD_PATHS[role], { replace: true });
   };
 
   return (
@@ -233,9 +234,50 @@ export const AppRoutes: React.FC = () => {
             </RoleGuard>
           }
         />
+        <Route
+          path="/dashboard/airline"
+          element={
+            <RoleGuard allowedRoles={['airline']}>
+              <AirlineDashboard />
+            </RoleGuard>
+          }
+        />
+        <Route
+          path="/airline/bookings"
+          element={
+            <RoleGuard allowedRoles={['airline', 'freight_forwarder']}>
+              <AirlineBookingsPage />
+            </RoleGuard>
+          }
+        />
+        <Route
+          path="/dashboard/ground-handler"
+          element={
+            <RoleGuard allowedRoles={['ground_handler']}>
+              <GroundHandlerDashboard />
+            </RoleGuard>
+          }
+        />
+        <Route
+          path="/ground-handling/operations"
+          element={
+            <RoleGuard allowedRoles={['ground_handler', 'airline', 'destination_agent']}>
+              <GroundHandlingOpsPage />
+            </RoleGuard>
+          }
+        />
+        <Route
+          path="/dashboard/destination"
+          element={
+            <RoleGuard allowedRoles={['destination_agent', 'importer']}>
+              <DestinationConsigneeDashboard />
+            </RoleGuard>
+          }
+        />
 
         {/* Multi-Provider Discovery, Requests & Quotation Comparison */}
         <Route path="/providers" element={<ServiceProviderDirectoryPage />} />
+        <Route path="/directory" element={<ServiceProviderDirectoryPage />} />
         <Route path="/service-requests" element={<ServiceRequestsPage />} />
         <Route
           path="/quotations"
@@ -342,10 +384,20 @@ export const AppRoutes: React.FC = () => {
         <Route path="/documents" element={<DocumentCentrePage />} />
         <Route path="/documents/:docId" element={<DocumentReviewPage />} />
         <Route path="/tasks" element={<TasksPage />} />
+        <Route path="/messages" element={<MessagesPage />} />
         <Route path="/collaboration" element={<CollaborationPage />} />
         <Route path="/timeline" element={<TimelinePage />} />
         <Route path="/alerts" element={<AlertsCentrePage />} />
         <Route path="/analytics" element={<AnalyticsDashboardPage />} />
+        <Route
+          path="/admin/verification"
+          element={
+            <RoleGuard allowedRoles={['admin']}>
+              <AdminVerificationPage />
+            </RoleGuard>
+          }
+        />
+        <Route path="/tracking/vehicle/:vehicleNumber" element={<VehicleTrackingPage />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Route>
 

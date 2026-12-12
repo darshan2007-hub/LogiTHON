@@ -9,8 +9,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { respondServiceRequestApi, submitQuotationApi } from '../../services/ecosystemApi';
-import { ServiceRequestRecord, ServiceRequestStatus } from '../../types';
+import {
+  respondServiceRequestApi,
+  reviseQuotationApi,
+  submitQuotationApi,
+} from '../../services/ecosystemApi';
+import { QuotationRecord, ServiceRequestRecord, ServiceRequestStatus } from '../../types';
 
 const STATUS_BADGES: Record<ServiceRequestStatus, string> = {
   pending: 'bg-[#F9EAE3] text-[#D94E28]',
@@ -26,15 +30,32 @@ export const ServiceRequestsPage: React.FC = () => {
   const { user, ecosystemOverview, refreshEcosystem, addToast } = useApp();
   const [statusFilter, setStatusFilter] = useState<'all' | ServiceRequestStatus>('all');
   const [quoteModalReq, setQuoteModalReq] = useState<ServiceRequestRecord | null>(null);
+  const [editingQuote, setEditingQuote] = useState<QuotationRecord | null>(null);
   const [currency, setCurrency] = useState('INR');
-  const [totalCost, setTotalCost] = useState('45000');
-  const [transitDays, setTransitDays] = useState('23');
+  const [freightCharges, setFreightCharges] = useState('');
+  const [transportCharges, setTransportCharges] = useState('');
+  const [handlingCharges, setHandlingCharges] = useState('');
+  const [customsCharges, setCustomsCharges] = useState('');
+  const [otherCharges, setOtherCharges] = useState('');
+  const [totalCost, setTotalCost] = useState('');
+  const [transitDays, setTransitDays] = useState('');
   const [serviceDetails, setServiceDetails] = useState('');
-  const [includedCharges, setIncludedCharges] = useState('Origin THC, Bill of Lading, VGM Filing');
-  const [excludedCharges, setExcludedCharges] = useState('Customs Duty, Marine Insurance');
-  const [validityUntil, setValidityUntil] = useState('2026-07-31');
-  const [terms, setTerms] = useState('Payment within 15 days of B/L issuance.');
+  const [carrierOrLine, setCarrierOrLine] = useState('');
+  const [vesselOrFlight, setVesselOrFlight] = useState('');
+  const [includedCharges, setIncludedCharges] = useState('');
+  const [excludedCharges, setExcludedCharges] = useState('');
+  const [validityUntil, setValidityUntil] = useState('');
+  const [terms, setTerms] = useState('Standard DCSA / FIATA terms apply.');
+  const [airlineName, setAirlineName] = useState('');
+  const [flightRouting, setFlightRouting] = useState('');
+  const [ratePerKg, setRatePerKg] = useState('');
+  const [revisionNote, setRevisionNote] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const quotations = useMemo(
+    () => ecosystemOverview?.quotations ?? [],
+    [ecosystemOverview]
+  );
 
   const requests = useMemo(() => {
     const items = ecosystemOverview?.service_requests ?? [];
@@ -44,7 +65,8 @@ export const ServiceRequestsPage: React.FC = () => {
 
   const handleRespond = async (
     req: ServiceRequestRecord,
-    action: 'accept' | 'reject' | 'request_info'
+    action: 'accept' | 'reject' | 'request_info',
+    available?: boolean
   ) => {
     setBusyId(req.request_id);
     try {
@@ -52,9 +74,19 @@ export const ServiceRequestsPage: React.FC = () => {
         action === 'request_info'
           ? 'Please confirm HS code, gross weight, and stuffing schedule.'
           : action === 'accept'
-            ? 'Service request accepted; ready to coordinate.'
-            : 'Capacity unavailable for requested sailings.';
-      await respondServiceRequestApi(user.id, user.role, req.request_id, action, note);
+            ? req.service_category === 'cargo_transportation'
+              ? 'Available to inspect & submit transport quote / vehicle assignment.'
+              : 'Service request accepted; ready to coordinate.'
+            : 'Capacity unavailable for requested sailings or schedule.';
+      await respondServiceRequestApi(
+        user.id,
+        user.role,
+        req.request_id,
+        action,
+        note,
+        available,
+        available === undefined ? '' : available ? 'Available for requested pickup date' : 'Unavailable'
+      );
       await refreshEcosystem();
       addToast({
         title: `Request ${req.request_id} updated`,
@@ -72,37 +104,125 @@ export const ServiceRequestsPage: React.FC = () => {
     }
   };
 
+  const openQuoteModal = (req: ServiceRequestRecord, existingQuote?: QuotationRecord) => {
+    setQuoteModalReq(req);
+    setEditingQuote(existingQuote ?? null);
+    setCurrency(existingQuote?.currency || 'INR');
+    setFreightCharges(existingQuote?.freight_charges ? String(existingQuote.freight_charges) : '');
+    setTransportCharges(existingQuote?.transport_charges ? String(existingQuote.transport_charges) : '');
+    setHandlingCharges(existingQuote?.handling_charges ? String(existingQuote.handling_charges) : '');
+    setCustomsCharges(existingQuote?.customs_charges ? String(existingQuote.customs_charges) : '');
+    setOtherCharges(existingQuote?.other_charges ? String(existingQuote.other_charges) : '');
+    setTotalCost(existingQuote ? String(existingQuote.total_cost) : '');
+    setTransitDays(existingQuote ? String(existingQuote.transit_time_days) : '');
+    setServiceDetails(existingQuote?.service_details || '');
+    setCarrierOrLine(existingQuote?.carrier_or_shipping_line || '');
+    setVesselOrFlight(existingQuote?.vessel_or_flight_info || '');
+    setIncludedCharges(existingQuote?.included_charges.join(', ') || '');
+    setExcludedCharges(existingQuote?.excluded_charges.join(', ') || '');
+    setValidityUntil(existingQuote?.validity_until || '');
+    setTerms(existingQuote?.terms || 'Standard DCSA / FIATA terms apply.');
+    setAirlineName(existingQuote?.airline_name || '');
+    setFlightRouting(existingQuote?.flight_routing || '');
+    setRatePerKg(existingQuote?.rate_per_kg ? String(existingQuote.rate_per_kg) : '');
+    setRevisionNote('');
+  };
+
+  const computedItemizedSum =
+    (Number(freightCharges) || 0) +
+    (Number(transportCharges) || 0) +
+    (Number(handlingCharges) || 0) +
+    (Number(customsCharges) || 0) +
+    (Number(otherCharges) || 0);
+
   const handleSubmitQuote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!quoteModalReq) return;
+    const finalTotal = Number(totalCost) || computedItemizedSum;
+    if (!finalTotal || finalTotal <= 0) {
+      addToast({
+        title: 'Enter a valid cost',
+        description: 'Provide itemized charges or total estimated cost.',
+        variant: 'error',
+      });
+      return;
+    }
     setBusyId(quoteModalReq.request_id);
     try {
-      await submitQuotationApi(user.id, user.role, {
-        service_request_id: quoteModalReq.request_id,
-        currency,
-        total_cost: Number(totalCost) || 45000,
-        transit_time_days: Number(transitDays) || 23,
-        service_details:
-          serviceDetails.trim() ||
-          `Direct corridor handling (${quoteModalReq.origin} -> ${quoteModalReq.destination})`,
-        included_charges: includedCharges
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-        excluded_charges: excludedCharges
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-        validity_until: validityUntil,
-        terms,
-      });
-      await refreshEcosystem();
-      addToast({
-        title: 'Quotation submitted',
-        description: `Sent quotation to ${quoteModalReq.exporter_name}.`,
-        variant: 'success',
-      });
+      if (editingQuote) {
+        await reviseQuotationApi(user.id, user.role, editingQuote.quotation_id, {
+          freight_charges: Number(freightCharges) || undefined,
+          transport_charges: Number(transportCharges) || undefined,
+          handling_charges: Number(handlingCharges) || undefined,
+          customs_charges: Number(customsCharges) || undefined,
+          other_charges: Number(otherCharges) || undefined,
+          total_cost: finalTotal,
+          transit_time_days: Number(transitDays) || 1,
+          service_details: serviceDetails.trim(),
+          carrier_or_shipping_line: carrierOrLine.trim() || undefined,
+          vessel_or_flight_info: vesselOrFlight.trim() || undefined,
+          included_charges: includedCharges
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          excluded_charges: excludedCharges
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          validity_until: validityUntil,
+          terms,
+          airline_name: airlineName.trim() || undefined,
+          flight_routing: flightRouting.trim() || undefined,
+          revision_note: revisionNote.trim() || 'Updated quotation figures.',
+        });
+        await refreshEcosystem();
+        addToast({
+          title: `Quotation ${editingQuote.quotation_id} revised`,
+          description: `Sent updated estimate to ${quoteModalReq.exporter_name}.`,
+          variant: 'success',
+        });
+      } else {
+        await submitQuotationApi(user.id, user.role, {
+          service_request_id: quoteModalReq.request_id,
+          currency,
+          freight_charges: Number(freightCharges) || undefined,
+          transport_charges: Number(transportCharges) || undefined,
+          handling_charges: Number(handlingCharges) || undefined,
+          customs_charges: Number(customsCharges) || undefined,
+          other_charges: Number(otherCharges) || undefined,
+          total_cost: finalTotal,
+          transit_time_days: Number(transitDays) || 1,
+          origin: quoteModalReq.origin,
+          destination: quoteModalReq.destination,
+          service_details:
+            serviceDetails.trim() ||
+            `Direct corridor handling (${quoteModalReq.origin} -> ${quoteModalReq.destination})`,
+          carrier_or_shipping_line: carrierOrLine.trim() || undefined,
+          vessel_or_flight_info: vesselOrFlight.trim() || undefined,
+          included_charges: includedCharges
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          excluded_charges: excludedCharges
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          validity_until: validityUntil,
+          terms,
+          airline_name: airlineName.trim() || undefined,
+          flight_routing: flightRouting.trim() || undefined,
+          rate_per_kg: Number(ratePerKg) > 0 ? Number(ratePerKg) : undefined,
+          is_estimate: true,
+        });
+        await refreshEcosystem();
+        addToast({
+          title: 'Quotation submitted',
+          description: `Sent estimate to ${quoteModalReq.exporter_name}.`,
+          variant: 'success',
+        });
+      }
       setQuoteModalReq(null);
+      setEditingQuote(null);
     } catch (err) {
       addToast({
         title: 'Quotation submission failed',
@@ -179,11 +299,11 @@ export const ServiceRequestsPage: React.FC = () => {
         <div className="rounded-sm border border-[#DDD8D0] bg-white p-10 text-center">
           <ClipboardList className="mx-auto h-8 w-8 text-[#77736D]" />
           <p className="mt-2 font-serif text-lg font-medium text-[#1A1A1A]">
-            No service requests match this filter
+            No quotation requests yet.
           </p>
           <p className="mt-1 text-xs text-[#77736D]">
             {user.role === 'exporter'
-              ? 'Visit the Service Provider Directory to send RFQs or service requests.'
+              ? 'Send a service request from the Service Provider Directory to receive quotations from logistics providers.'
               : 'New exporter service requests assigned to your company will appear here.'}
           </p>
         </div>
@@ -191,6 +311,12 @@ export const ServiceRequestsPage: React.FC = () => {
         <div className="space-y-3">
           {requests.map((req) => {
             const isAssignedRecipient = req.provider_user_id === user.id;
+            const existingQuote = quotations.find(
+              (q) => q.service_request_id === req.request_id && q.provider_user_id === user.id
+            );
+            const supportsQuote =
+              req.service_category === 'freight_quotation' ||
+              req.service_category === 'cargo_transportation';
             return (
               <div
                 key={req.request_id}
@@ -243,26 +369,39 @@ export const ServiceRequestsPage: React.FC = () => {
                     req.status !== 'closed' &&
                     req.status !== 'rejected' && (
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {req.service_category === 'freight_quotation' && (
+                        {supportsQuote && !existingQuote && (
                           <button
                             type="button"
                             disabled={busyId === req.request_id}
-                            onClick={() => {
-                              setQuoteModalReq(req);
-                              setServiceDetails('');
-                            }}
+                            onClick={() => openQuoteModal(req)}
                             className="inline-flex items-center gap-1 rounded-sm bg-[#D94E28] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#BC3E22]"
                           >
-                            <IndianRupee className="h-3.5 w-3.5" /> Submit Quotation
+                            <IndianRupee className="h-3.5 w-3.5" />{' '}
+                            {req.service_category === 'cargo_transportation'
+                              ? 'Submit Transport Quote'
+                              : 'Submit Quotation'}
                           </button>
                         )}
+                        {supportsQuote &&
+                          existingQuote &&
+                          (existingQuote.status === 'submitted' || existingQuote.status === 'revised') && (
+                            <button
+                              type="button"
+                              disabled={busyId === req.request_id}
+                              onClick={() => openQuoteModal(req, existingQuote)}
+                              className="inline-flex items-center gap-1 rounded-sm border border-[#D94E28] px-3 py-1.5 text-xs font-medium text-[#D94E28] hover:bg-[#F9EAE3]"
+                            >
+                              <IndianRupee className="h-3.5 w-3.5" /> Revise Quote (v{existingQuote.revision_number})
+                            </button>
+                          )}
                         <button
                           type="button"
                           disabled={busyId === req.request_id}
-                          onClick={() => void handleRespond(req, 'accept')}
+                          onClick={() => void handleRespond(req, 'accept', true)}
                           className="inline-flex items-center gap-1 rounded-sm border border-[#28734D] px-3 py-1.5 text-xs font-medium text-[#28734D] hover:bg-[#EBF5EF]"
                         >
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Accept
+                          <CheckCircle2 className="h-3.5 w-3.5" />{' '}
+                          {req.service_category === 'cargo_transportation' ? 'Accept / Available' : 'Accept'}
                         </button>
                         <button
                           type="button"
@@ -299,7 +438,11 @@ export const ServiceRequestsPage: React.FC = () => {
             <div className="flex items-start justify-between border-b border-[#DDD8D0] pb-3">
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#77736D]">
-                  Submit Freight Quotation
+                  {editingQuote
+                    ? `Revise Quotation ${editingQuote.quotation_id} (v${editingQuote.revision_number + 1})`
+                    : quoteModalReq.service_category === 'cargo_transportation'
+                      ? 'Submit Transport Quotation (Estimate)'
+                      : 'Submit Freight Quotation (Estimate)'}
                 </p>
                 <h2 className="mt-1 font-serif text-lg font-semibold text-[#1A1A1A]">
                   {quoteModalReq.shipment_id} — {quoteModalReq.exporter_name}
@@ -307,11 +450,82 @@ export const ServiceRequestsPage: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => setQuoteModalReq(null)}
+                onClick={() => {
+                  setQuoteModalReq(null);
+                  setEditingQuote(null);
+                }}
                 className="text-[#77736D] hover:text-[#1A1A1A]"
               >
                 <X className="h-5 w-5" />
               </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="block text-xs font-medium mb-1">
+                  {quoteModalReq.service_category === 'cargo_transportation'
+                    ? 'Base Transport Cost'
+                    : 'Sea / Air Freight Charges'}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={quoteModalReq.service_category === 'cargo_transportation' ? transportCharges : freightCharges}
+                  onChange={(e) =>
+                    quoteModalReq.service_category === 'cargo_transportation'
+                      ? setTransportCharges(e.target.value)
+                      : setFreightCharges(e.target.value)
+                  }
+                  placeholder="0"
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+              {quoteModalReq.service_category !== 'cargo_transportation' && (
+                <div>
+                  <label className="block text-xs font-medium mb-1">Transport Charges</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={transportCharges}
+                    onChange={(e) => setTransportCharges(e.target.value)}
+                    placeholder="0"
+                    className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium mb-1">Handling Charges</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={handlingCharges}
+                  onChange={(e) => setHandlingCharges(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Customs Charges</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={customsCharges}
+                  onChange={(e) => setCustomsCharges(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Other Charges</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={otherCharges}
+                  onChange={(e) => setOtherCharges(e.target.value)}
+                  placeholder="0"
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -320,6 +534,7 @@ export const ServiceRequestsPage: React.FC = () => {
                 <select
                   value={currency}
                   onChange={(e) => setCurrency(e.target.value)}
+                  disabled={Boolean(editingQuote)}
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
                 >
                   <option value="INR">INR (₹)</option>
@@ -328,12 +543,17 @@ export const ServiceRequestsPage: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-medium mb-1">Total Cost *</label>
+                <label className="block text-xs font-medium mb-1">
+                  Estimated Total Cost *
+                  {computedItemizedSum > 0 && !totalCost && (
+                    <span className="ml-1 text-[10px] text-[#28734D]">({computedItemizedSum.toLocaleString()})</span>
+                  )}
+                </label>
                 <input
                   type="number"
-                  required
                   min={1}
-                  value={totalCost}
+                  required={!computedItemizedSum}
+                  value={totalCost || (computedItemizedSum > 0 ? String(computedItemizedSum) : '')}
                   onChange={(e) => setTotalCost(e.target.value)}
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
                 />
@@ -406,10 +626,79 @@ export const ServiceRequestsPage: React.FC = () => {
               </div>
             </div>
 
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="block text-xs font-medium mb-1">Carrier / Airline (Optional)</label>
+                <input
+                  type="text"
+                  value={airlineName}
+                  onChange={(e) => setAirlineName(e.target.value)}
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Flight / Port Routing</label>
+                <input
+                  type="text"
+                  value={flightRouting}
+                  onChange={(e) => setFlightRouting(e.target.value)}
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Rate / kg (Air)</label>
+                <input
+                  type="number"
+                  value={ratePerKg}
+                  onChange={(e) => setRatePerKg(e.target.value)}
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium mb-1">Carrier / Shipping Line / Fleet</label>
+                <input
+                  type="text"
+                  value={carrierOrLine}
+                  onChange={(e) => setCarrierOrLine(e.target.value)}
+                  placeholder="e.g. Maersk / Emirates SkyCargo"
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Vessel / Voyage or Flight No.</label>
+                <input
+                  type="text"
+                  value={vesselOrFlight}
+                  onChange={(e) => setVesselOrFlight(e.target.value)}
+                  placeholder="e.g. MV Horizon V-402 / EK-545"
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            {editingQuote && (
+              <div>
+                <label className="block text-xs font-medium mb-1">Revision Note</label>
+                <input
+                  type="text"
+                  value={revisionNote}
+                  onChange={(e) => setRevisionNote(e.target.value)}
+                  placeholder="Reason for updated estimate..."
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
+                />
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 border-t border-[#DDD8D0] pt-3">
               <button
                 type="button"
-                onClick={() => setQuoteModalReq(null)}
+                onClick={() => {
+                  setQuoteModalReq(null);
+                  setEditingQuote(null);
+                }}
                 className="rounded-sm border border-[#DDD8D0] px-4 py-2 text-xs font-medium"
               >
                 Cancel
@@ -419,7 +708,7 @@ export const ServiceRequestsPage: React.FC = () => {
                 disabled={busyId === quoteModalReq.request_id}
                 className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BC3E22]"
               >
-                Submit Quotation
+                {editingQuote ? 'Save & Resubmit Revision' : 'Submit Quotation'}
               </button>
             </div>
           </form>

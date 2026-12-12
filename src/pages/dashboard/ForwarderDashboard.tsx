@@ -113,7 +113,7 @@ export const ForwarderDashboard: React.FC = () => {
           <p className="mt-2 font-serif text-3xl font-semibold tabular-nums text-[#1A1A1A]">
             {forwarderTasks.length}
           </p>
-          <p className="mt-1 text-xs text-[#77736D]">Next cut-off Dec 13</p>
+          <p className="mt-1 text-xs text-[#77736D]">Operational items awaiting action</p>
         </div>
       </div>
 
@@ -147,6 +147,11 @@ export const ForwarderDashboard: React.FC = () => {
               <span className="text-xs text-[#77736D]">Pre-gate consolidation check</span>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {shipments.length === 0 && (
+                <p className="p-5 text-xs text-[#77736D]">
+                  No assigned shipments yet. Incoming freight requests and active files will appear here.
+                </p>
+              )}
               {shipments.slice(0, 4).map((shp) => (
                 <div
                   key={shp.id}
@@ -193,6 +198,11 @@ export const ForwarderDashboard: React.FC = () => {
               </span>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {quotations.length === 0 && (
+                <p className="p-5 text-xs text-[#77736D]">
+                  No quotation requests yet. Check Service Requests to submit new freight quotations.
+                </p>
+              )}
               {quotations.map((q) => (
                 <div
                   key={q.id}
@@ -238,7 +248,13 @@ export const ForwarderDashboard: React.FC = () => {
             <h2 className="font-serif text-xl font-semibold text-[#1A1A1A]">
               Corridor Activity Log
             </h2>
-            <ActivityTimeline events={activities.slice(0, 4)} />
+            {activities.length === 0 ? (
+              <div className="border border-[#DDD8D0] bg-white p-5 text-xs text-[#77736D]">
+                No corridor activity logged yet.
+              </div>
+            ) : (
+              <ActivityTimeline events={activities.slice(0, 4)} />
+            )}
           </section>
         </div>
 
@@ -253,6 +269,9 @@ export const ForwarderDashboard: React.FC = () => {
                 Open Planner
               </Link>
             </div>
+            {Object.values(aiPlans).length === 0 && (
+              <p className="text-xs text-[#77736D]">No route plans generated yet.</p>
+            )}
             {Object.values(aiPlans).map((plan) => {
               const shp = shipments.find((s) => s.id === plan.shipmentId);
               return (
@@ -280,6 +299,11 @@ export const ForwarderDashboard: React.FC = () => {
               </h3>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {recommendedPartners.length === 0 && (
+                <p className="px-4 py-3 text-xs text-[#77736D]">
+                  Visit Partner Management or Service Directory to view registered providers.
+                </p>
+              )}
               {recommendedPartners.map((partner) => (
                 <div key={partner.id} className="px-4 py-3 text-xs space-y-1">
                   <div className="flex items-center justify-between">
@@ -304,6 +328,9 @@ export const ForwarderDashboard: React.FC = () => {
               </Link>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {forwarderTasks.length === 0 && (
+                <p className="px-4 py-3 text-xs text-[#77736D]">No pending tasks.</p>
+              )}
               {forwarderTasks.slice(0, 4).map((t) => (
                 <div key={t.id} className="px-4 py-3 text-xs space-y-1">
                   <div className="flex items-center justify-between">
@@ -327,6 +354,9 @@ export const ForwarderDashboard: React.FC = () => {
               </Link>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {documents.length === 0 && (
+                <p className="px-4 py-3 text-xs text-[#77736D]">No documents uploaded yet.</p>
+              )}
               {documents.slice(0, 4).map((d) => (
                 <Link
                   key={d.id}

@@ -3,6 +3,7 @@ import { Container, Plus } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { EmptyState } from '../../components/common/EmptyState';
 import { ContainerAllocation, ContainerSizeType } from '../../types';
 
 const CONTAINER_TYPES: ContainerSizeType[] = [
@@ -18,15 +19,16 @@ export const ContainerManagementPage: React.FC = () => {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ContainerAllocation | null>(null);
   const [shipmentId, setShipmentId] = useState(shipments[0]?.id ?? '');
-  const [bookingRef, setBookingRef] = useState(bookings[0]?.bookingRef ?? 'PCCL-884120-IN');
-  const [containerNumber, setContainerNumber] = useState('MSCU 614902-7');
+  const [bookingRef, setBookingRef] = useState(bookings[0]?.bookingRef ?? '');
+  const [containerNumber, setContainerNumber] = useState('');
   const [containerType, setContainerType] = useState<ContainerSizeType>('40FT High Cube');
-  const [capacity, setCapacity] = useState('28,600 kg / 76.3 m³');
+  const [capacity, setCapacity] = useState('');
   const [gateInStatus, setGateInStatus] =
     useState<ContainerAllocation['gateInStatus']>('Gate-In Scheduled');
-  const [allocationDate, setAllocationDate] = useState('2026-12-10');
-  const [gateInDeadline, setGateInDeadline] = useState('2026-12-15 18:00');
+  const [allocationDate, setAllocationDate] = useState('');
+  const [gateInDeadline, setGateInDeadline] = useState('');
   const [remarks, setRemarks] = useState('');
+  const [saving, setSaving] = useState(false);
 
   const openModal = (existing?: ContainerAllocation) => {
     if (existing) {
@@ -43,33 +45,38 @@ export const ContainerManagementPage: React.FC = () => {
     } else {
       setEditing(null);
       setShipmentId(shipments[0]?.id ?? '');
-      setBookingRef(bookings[0]?.bookingRef ?? 'PCCL-884120-IN');
-      setContainerNumber(`MSCU ${Math.floor(100000 + Math.random() * 899999)}-4`);
+      setBookingRef(bookings[0]?.bookingRef ?? '');
+      setContainerNumber('');
       setContainerType('40FT High Cube');
-      setCapacity('28,600 kg / 76.3 m³');
+      setCapacity('');
       setGateInStatus('Gate-In Scheduled');
       setAllocationDate(new Date().toISOString().slice(0, 10));
-      setGateInDeadline('2026-12-16 18:00');
-      setRemarks('Equipment inspected and cleared for terminal release.');
+      setGateInDeadline('');
+      setRemarks('');
     }
     setModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    saveContainerAllocation({
-      id: editing?.id,
-      shipmentId,
-      bookingRef,
-      containerNumber,
-      containerType,
-      capacity,
-      gateInStatus,
-      allocationDate,
-      gateInDeadline,
-      remarks,
-    });
-    setModalOpen(false);
+    setSaving(true);
+    try {
+      await saveContainerAllocation({
+        id: editing?.id,
+        shipmentId,
+        bookingRef,
+        containerNumber,
+        containerType,
+        capacity,
+        gateInStatus,
+        allocationDate,
+        gateInDeadline,
+        remarks,
+      });
+      setModalOpen(false);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -90,6 +97,12 @@ export const ContainerManagementPage: React.FC = () => {
         }
       />
 
+      {containers.length === 0 ? (
+        <EmptyState
+          title="No container allocations yet."
+          description="Allocate an ISO container to any assigned shipment to persist equipment & gate-in status."
+        />
+      ) : (
       <div className="overflow-x-auto border border-[#DDD8D0] bg-white">
         <table className="w-full min-w-[820px] border-collapse text-left text-sm">
           <thead>
@@ -143,6 +156,7 @@ export const ContainerManagementPage: React.FC = () => {
           </tbody>
         </table>
       </div>
+      )}
 
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -266,9 +280,10 @@ export const ContainerManagementPage: React.FC = () => {
               </button>
               <button
                 type="submit"
-                className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white"
+                disabled={saving}
+                className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
               >
-                Save Allocation
+                {saving ? 'Saving...' : 'Save Allocation'}
               </button>
             </div>
           </form>

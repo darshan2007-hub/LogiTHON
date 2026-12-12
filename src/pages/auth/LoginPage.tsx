@@ -11,40 +11,41 @@ const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
   customs: '/dashboard/customs',
   shipping_liner: '/dashboard/liner',
   warehouse: '/dashboard/warehouse',
+  airline: '/dashboard/airline',
+  ground_handler: '/dashboard/ground-handler',
+  destination_agent: '/dashboard/destination',
+  importer: '/dashboard/destination',
+  admin: '/admin/verification',
 };
 
 export const LoginPage: React.FC = () => {
   const { login, addToast } = useApp();
   const navigate = useNavigate();
 
-  const [email, setEmail] = useState('ananya@kaverispices.in');
-  const [password, setPassword] = useState('••••••••••••');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
   const [forgotOpen, setForgotOpen] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!email.trim() || !password.trim()) {
+    if (!email.trim() || !password) {
       setError('Enter both your work email and password to continue.');
       return;
     }
     setError('');
-    login(email, undefined, rememberMe);
-    const inferredRole: StakeholderRole = email.includes('freight') || email.includes('nordic')
-      ? 'freight_forwarder'
-      : email.includes('customs') || email.includes('portclear')
-        ? 'customs'
-        : email.includes('liner') || email.includes('pacific')
-          ? 'shipping_liner'
-          : 'exporter';
-    navigate(ROLE_DASHBOARD[inferredRole]);
-  };
-
-  const handleDemoLogin = (role: StakeholderRole, demoEmail: string) => {
-    login(demoEmail, role, true);
-    navigate(ROLE_DASHBOARD[role]);
+    setSubmitting(true);
+    try {
+      const role = await login(email.trim(), password, rememberMe);
+      navigate(ROLE_DASHBOARD[role]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleResetPassword = (e: React.FormEvent) => {
@@ -85,28 +86,17 @@ export const LoginPage: React.FC = () => {
 
         <div className="mt-10 border-t border-[#DDD8D0] pt-6">
           <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#77736D]">
-            Instant Role Inspection
+            New to LogiConnect?
           </p>
           <p className="mt-1 text-xs text-[#57534E]">
-            Sign in directly to any stakeholder desk with pre-loaded export data:
+            Register your company as an Exporter, Freight Forwarder, Customs Broker, Transporter, Airline, or Shipping Line.
           </p>
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            {[
-              { role: 'exporter' as const, label: 'Exporter Desk', email: 'ananya@kaverispices.in' },
-              { role: 'freight_forwarder' as const, label: 'Forwarder Desk', email: 'h.lindqvist@nordicbridge-freight.com' },
-              { role: 'customs' as const, label: 'Customs Desk', email: 'w.vanderberg@portclear-customs.nl' },
-              { role: 'shipping_liner' as const, label: 'Shipping Liner Desk', email: 'ml.tan@pacificcrest-lines.sg' },
-            ].map((item) => (
-              <button
-                key={item.role}
-                type="button"
-                onClick={() => handleDemoLogin(item.role, item.email)}
-                className="border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-left text-xs font-medium text-[#1A1A1A] hover:border-[#1A1A1A] hover:bg-white transition-colors"
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
+          <Link
+            to="/register"
+            className="mt-3 inline-flex items-center gap-1.5 border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs font-medium text-[#1A1A1A] hover:border-[#1A1A1A] hover:bg-white transition-colors"
+          >
+            Create Organization Account
+          </Link>
         </div>
       </div>
 
@@ -183,9 +173,10 @@ export const LoginPage: React.FC = () => {
 
               <button
                 type="submit"
-                className="mt-2 flex w-full items-center justify-center gap-2 rounded-sm bg-[#D94E28] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#BD411F] active:scale-[0.99] transition-all"
+                disabled={submitting}
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-sm bg-[#D94E28] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#BD411F] disabled:opacity-60 active:scale-[0.99] transition-all"
               >
-                Sign In to Workspace
+                {submitting ? 'Signing In...' : 'Sign In to Workspace'}
                 <ArrowRight className="h-4 w-4" />
               </button>
             </form>

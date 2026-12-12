@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { NavLink, Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
@@ -15,6 +15,7 @@ import {
   FileCheck2,
   FileText,
   LayoutDashboard,
+  MessageSquare,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
@@ -23,6 +24,7 @@ import {
   Settings,
   ShieldCheck,
   Ship,
+  Plane,
   Store,
   Truck,
   Users,
@@ -30,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { createMessagingSocket, fetchUnreadMessagesCountApi } from '../../services/messagingApi';
 import { ROLE_LABELS } from '../../utils/formatters';
 import { StakeholderRole } from '../../types';
 
@@ -58,6 +61,11 @@ const ROLE_DASHBOARD_PATH: Record<StakeholderRole, string> = {
   customs: '/dashboard/customs',
   shipping_liner: '/dashboard/liner',
   warehouse: '/dashboard/warehouse',
+  airline: '/dashboard/airline',
+  ground_handler: '/dashboard/ground-handler',
+  destination_agent: '/dashboard/destination',
+  importer: '/dashboard/destination',
+  admin: '/admin/verification',
 };
 
 export const AppSidebar: React.FC<AppSidebarProps> = ({
@@ -84,6 +92,31 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   const pendingClearancesCount = clearances.filter(
     (c) => c.status !== 'Clearance Approved'
   ).length;
+  const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    fetchUnreadMessagesCountApi(user.id, user.role)
+      .then((count) => {
+        if (active) setUnreadMessagesCount(count);
+      })
+      .catch(() => {
+        // ignore if unauthenticated
+      });
+
+    const socket = createMessagingSocket();
+    if (socket) {
+      socket.on('unread_count_updated', (payload: { unread_count: number }) => {
+        if (active && typeof payload?.unread_count === 'number') {
+          setUnreadMessagesCount(payload.unread_count);
+        }
+      });
+    }
+    return () => {
+      active = false;
+      socket?.disconnect();
+    };
+  }, [user.id, user.role]);
 
   const getRolePrimaryItems = (): NavItem[] => {
     switch (user.role) {
@@ -126,6 +159,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
             label: 'Partner Management',
             to: '/partners',
             icon: Building2,
+          },
+          {
+            label: 'Airline Bookings',
+            to: '/airline/bookings',
+            icon: Plane,
           },
         ];
       case 'transporter':
@@ -213,6 +251,69 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
             icon: Package,
           },
         ];
+      case 'airline':
+        return [
+          {
+            label: 'Dashboard',
+            to: '/dashboard/airline',
+            icon: LayoutDashboard,
+          },
+          {
+            label: 'Flight Bookings & MAWB',
+            to: '/airline/bookings',
+            icon: Plane,
+          },
+          {
+            label: 'Air Shipments',
+            to: '/shipments',
+            icon: Package,
+          },
+        ];
+      case 'ground_handler':
+        return [
+          {
+            label: 'Dashboard',
+            to: '/dashboard/ground-handler',
+            icon: LayoutDashboard,
+          },
+          {
+            label: 'Terminal Acceptance & Security',
+            to: '/ground-handling/operations',
+            icon: ShieldCheck,
+          },
+          {
+            label: 'Air Shipments',
+            to: '/shipments',
+            icon: Package,
+          },
+        ];
+      case 'destination_agent':
+      case 'importer':
+        return [
+          {
+            label: 'Dashboard',
+            to: '/dashboard/destination',
+            icon: LayoutDashboard,
+          },
+          {
+            label: 'Inbound Shipments',
+            to: '/shipments',
+            icon: Package,
+          },
+        ];
+      case 'admin':
+        return [
+          {
+            label: 'Provider Verification',
+            to: '/admin/verification',
+            icon: ShieldCheck,
+          },
+          {
+            label: 'Analytics Overview',
+            to: '/analytics',
+            icon: BarChart3,
+          },
+        ];
     }
   };
 
@@ -262,6 +363,13 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
           to: '/tasks',
           icon: CheckSquare,
           badge: openTasksCount,
+        },
+        {
+          label: 'Messages',
+          to: '/messages',
+          icon: MessageSquare,
+          badge: unreadMessagesCount,
+          accentBadge: unreadMessagesCount > 0,
         },
         {
           label: 'Stakeholders',

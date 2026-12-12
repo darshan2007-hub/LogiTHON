@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Download, ZoomIn, ZoomOut } from 'lucide-react';
 import { DocumentItem, Shipment } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
+import { useApp } from '../../context/AppContext';
+import { fetchDocumentDownloadBlobApi } from '../../services/ecosystemApi';
 import { downloadTextFile } from '../../utils/formatters';
 
 interface DocumentPreviewProps {
@@ -13,25 +15,78 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
   document,
   shipment,
 }) => {
+  const { user, addToast } = useApp();
   const [zoom, setZoom] = useState(100);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [blobMime, setBlobMime] = useState<string>('');
+  const [loadingBinary, setLoadingBinary] = useState(false);
 
-  const handleDownload = () => {
-    const content = [
-      `LOGICONNECT DOCUMENT EXPORT`,
-      `===========================`,
-      `Document: ${document.name}`,
-      `Type: ${document.type}`,
-      `File: ${document.fileName} (${document.fileSize})`,
-      `Shipment Reference: ${document.shipmentRef}`,
-      `Status: ${document.reviewStatus}`,
-      `Uploaded By: ${document.uploadedBy} on ${document.uploadDate}`,
-      ``,
-      `EXTRACTED FIELDS`,
-      ...document.extractedFields.map(
-        (f) => `- ${f.label}: ${f.value || '[MISSING]'} (Confidence: ${f.confidence}%)`
-      ),
-    ].join('\n');
-    downloadTextFile(`${document.shipmentRef}_${document.type.replace(/\s+/g, '_')}.txt`, content);
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+    if (!user.id || !document.id) return undefined;
+    setLoadingBinary(true);
+    fetchDocumentDownloadBlobApi(user.id, user.role, document.id, true)
+      .then(({ blob, mimeType }) => {
+        if (!active) return;
+        createdUrl = URL.createObjectURL(blob);
+        setBlobUrl(createdUrl);
+        setBlobMime(mimeType);
+      })
+      .catch(() => {
+        if (!active) return;
+        setBlobUrl(null);
+        setBlobMime('');
+      })
+      .finally(() => {
+        if (active) setLoadingBinary(false);
+      });
+    return () => {
+      active = false;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [document.id, user.id, user.role]);
+
+  const handleDownload = async () => {
+    try {
+      const { blob, filename } = await fetchDocumentDownloadBlobApi(
+        user.id,
+        user.role,
+        document.id,
+        false
+      );
+      const url = URL.createObjectURL(blob);
+      const link = window.document.createElement('a');
+      link.href = url;
+      link.download = filename || document.fileName;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      addToast({
+        title: 'Binary download unavailable',
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Downloading extracted text inspection sheet instead.',
+        variant: 'info',
+      });
+      const content = [
+        `LOGICONNECT DOCUMENT EXPORT`,
+        `===========================`,
+        `Document: ${document.name}`,
+        `Type: ${document.type}`,
+        `File: ${document.fileName} (${document.fileSize})`,
+        `Shipment Reference: ${document.shipmentRef}`,
+        `Status: ${document.reviewStatus}`,
+        `Uploaded By: ${document.uploadedBy} on ${document.uploadDate}`,
+        ``,
+        `EXTRACTED FIELDS`,
+        ...document.extractedFields.map(
+          (f) => `- ${f.label}: ${f.value || '[MISSING]'} (Confidence: ${f.confidence}%)`
+        ),
+      ].join('\n');
+      downloadTextFile(`${document.shipmentRef}_${document.type.replace(/\s+/g, '_')}.txt`, content);
+    }
   };
 
   return (
@@ -73,8 +128,29 @@ export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
         </div>
       </div>
 
-      {/* Rendered Trade Document Sheet */}
-      <div className="overflow-auto bg-[#E8E3DB] p-6">
+      {/* Rendered Binary File Preview + Trade Document Inspection Sheet */}
+      <div className="overflow-auto bg-[#E8E3DB] p-6 space-y-5">
+        {loadingBinary ? (
+          <div className="mx-auto max-w-xl border border-[#C8C2B8] bg-white p-4 text-center text-xs text-[#77736D]">
+            Loading authentic stored file preview...
+          </div>
+        ) : blobUrl && blobMime.includes('pdf') ? (
+          <div className="mx-auto max-w-xl border border-[#C8C2B8] bg-white">
+            <iframe
+              src={blobUrl}
+              title={document.fileName}
+              className="h-[420px] w-full"
+            />
+          </div>
+        ) : blobUrl && blobMime.startsWith('image/') ? (
+          <div className="mx-auto max-w-xl border border-[#C8C2B8] bg-white p-3 text-center">
+            <img
+              src={blobUrl}
+              alt={document.fileName}
+              className="mx-auto max-h-[420px] object-contain"
+            />
+          </div>
+        ) : null}
         <div
           style={{ transform: `scale(${zoom / 100})`, transformOrigin: 'top center' }}
           className="mx-auto max-w-xl border border-[#C8C2B8] bg-[#FAF8F5] p-7 shadow-sm transition-transform"

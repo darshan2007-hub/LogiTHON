@@ -4,7 +4,11 @@ export type StakeholderId =
   | 'transporter'
   | 'customs'
   | 'shipping_line'
-  | 'warehouse';
+  | 'warehouse'
+  | 'airline'
+  | 'ground_handler'
+  | 'destination_agent'
+  | 'importer';
 
 export interface Stakeholder {
   id: StakeholderId;
@@ -220,6 +224,90 @@ export const STAKEHOLDERS: Stakeholder[] = [
       'Issue verified cargo release for vessel loading',
     ],
     portalVisibility: 'Scoped view: warehouse bay allocation, storage conditions, and cargo release milestones.',
+  },
+  {
+    id: 'airline',
+    index: '07',
+    name: 'Airline Carrier',
+    shortName: 'AIRLINE',
+    company: 'Emirates SkyCargo (Demo Carrier)',
+    city: 'Chennai (MAA) -> Dubai (DXB)',
+    accentColor: '#D94E28',
+    roleSummary:
+      'Operates international freighter & widebody air capacity, confirms flight allocations, issues Master Air Waybills (MAWB), and records flight departures/arrivals.',
+    handoffFrom: 'Freight Forwarder & Ground Handler',
+    handoffTo: 'Destination Agent & Customs',
+    primaryMilestone: 'MAWB Issued & Flight Departed',
+    ownedDocuments: ['Master Air Waybill (MAWB)', 'Flight Booking Confirmation', 'Cargo Loading Confirmation'],
+    keyActions: [
+      'Confirm aircraft hold space and assign flight number',
+      'Issue MAWB upon cargo acceptance for carriage',
+      'Record manual departure & arrival updates cleanly',
+    ],
+    portalVisibility: 'Scoped view: air bookings, ULD load plans, AWB/MAWB, and flight schedule updates.',
+  },
+  {
+    id: 'ground_handler',
+    index: '08',
+    name: 'Air Cargo Terminal / GHA',
+    shortName: 'GROUND HANDLER',
+    company: 'AAICLAS Air Cargo Terminal',
+    city: 'Chennai Airport Cargo (MAA)',
+    accentColor: '#1E293B',
+    roleSummary:
+      'Receives export air cargo at airport sheds, performs X-Ray/ETD security screening, builds ULD pallets, and logs tarmac loading onto aircraft.',
+    handoffFrom: 'Transporter & Exporter',
+    handoffTo: 'Airline & Customs',
+    primaryMilestone: 'Security Screening & Loaded on Aircraft',
+    ownedDocuments: ['Air Cargo Acceptance Receipt', 'Security Screening Certificate', 'Cargo Loading Confirmation'],
+    keyActions: [
+      'Record physical piece count & terminal receipt at MAA',
+      'Complete SPX security screening & release to customs/airline',
+      'Confirm ULD aircraft loading prior to departure',
+    ],
+    portalVisibility: 'Scoped view: terminal acceptance, security screening holds/passes, and tarmac loading.',
+  },
+  {
+    id: 'destination_agent',
+    index: '09',
+    name: 'Destination Agent',
+    shortName: 'DEST AGENT',
+    company: 'Al Maktoum Air Cargo Agents',
+    city: 'Dubai International Cargo (DXB)',
+    accentColor: '#0F4C81',
+    roleSummary:
+      'Handles destination airport cargo break-bulk, Arrival Notice distribution, import release verification, and final consignee Proof of Delivery.',
+    handoffFrom: 'Airline & Import Customs',
+    handoffTo: 'Importer / Consignee',
+    primaryMilestone: 'Destination Cargo Received & Released',
+    ownedDocuments: ['Arrival Notice', 'Delivery Order', 'Proof of Delivery'],
+    keyActions: [
+      'Log aircraft arrival cargo receiving at DXB',
+      'Verify import customs release before handoff',
+      'Record final delivery and upload POD',
+    ],
+    portalVisibility: 'Scoped view: arrival flight manifests, import release, and last-mile delivery.',
+  },
+  {
+    id: 'importer',
+    index: '10',
+    name: 'Importer / Consignee',
+    shortName: 'CONSIGNEE',
+    company: 'Emirates Botanicals & Diagnostics LLC',
+    city: 'Dubai, UAE',
+    accentColor: '#28734D',
+    roleSummary:
+      'Authorized receiver tracking shipment arrivals, reviewing Commercial Invoice / Arrival Notice / Delivery Order, and confirming receipt.',
+    handoffFrom: 'Destination Agent & Customs',
+    handoffTo: 'Shipment Closed',
+    primaryMilestone: 'Delivered & Consignee Signed',
+    ownedDocuments: ['Purchase Order', 'Proof of Delivery'],
+    keyActions: [
+      'Review flight ETA and Arrival Notice',
+      'Monitor import customs clearance status',
+      'Confirm consignee receipt on delivery',
+    ],
+    portalVisibility: 'Scoped view: arrival updates, commercial invoice, and release documents.',
   },
 ];
 

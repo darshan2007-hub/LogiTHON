@@ -6,6 +6,7 @@ import { PageHeader } from '../../components/common/PageHeader';
 import { ShipmentTable } from '../../components/shipments/ShipmentTable';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { ActivityTimeline } from '../../components/timeline/ActivityTimeline';
+import { EmptyState } from '../../components/common/EmptyState';
 import { LogiMap } from '../../components/maps/LogiMap';
 import { buildShipmentJourneyMapData } from '../../data/mapLocations';
 import { ROLE_LABELS, formatShortDate } from '../../utils/formatters';
@@ -141,63 +142,80 @@ export const ExporterDashboard: React.FC = () => {
                 Full shipment register <ArrowRight className="h-3.5 w-3.5" />
               </Link>
             </div>
-            <ShipmentTable
-              shipments={shipments.slice(0, 5)}
-              stakeholders={stakeholders}
-              compact
-            />
+            {shipments.length === 0 ? (
+              <EmptyState
+                title="No shipments yet"
+                description="Create your first shipment to start managing your export logistics."
+                action={
+                  <Link
+                    to="/shipments/new"
+                    className="inline-flex items-center gap-2 rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BD411F]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Create Shipment
+                  </Link>
+                }
+              />
+            ) : (
+              <ShipmentTable
+                shipments={shipments.slice(0, 5)}
+                stakeholders={stakeholders}
+                compact
+              />
+            )}
           </section>
 
-          {/* 8-Stage Shipment Progress Tracker */}
-          <section className="border border-[#DDD8D0] bg-white p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DDD8D0] pb-3">
-              <div>
-                <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#77736D]">
-                  Live Consignment Milestone Tracker
-                </p>
-                <h2 className="font-serif text-lg font-semibold text-[#1A1A1A]">
-                  {shipments[0]?.reference} — {shipments[0]?.name}
-                </h2>
-              </div>
-              {shipments[0] && (
+          {/* Consignment Milestone Tracker */}
+          {shipments[0] && (
+            <section className="border border-[#DDD8D0] bg-white p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DDD8D0] pb-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#77736D]">
+                    Consignment Milestone Tracker
+                  </p>
+                  <h2 className="font-serif text-lg font-semibold text-[#1A1A1A]">
+                    {shipments[0].reference} — {shipments[0].name}
+                  </h2>
+                </div>
                 <Link
                   to={`/shipments/${shipments[0].id}`}
                   className="text-xs font-medium text-[#D94E28] hover:underline"
                 >
                   Open Workspace
                 </Link>
-              )}
-            </div>
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              {[
-                { label: 'Shipment Created', state: 'done' },
-                { label: 'Freight Forwarder Assigned', state: 'done' },
-                { label: 'Logistics Plan Confirmed', state: 'done' },
-                { label: 'Cargo Pickup', state: 'done' },
-                { label: 'Customs Clearance', state: 'active' },
-                { label: 'Vessel Booking', state: 'active' },
-                { label: 'Bill of Lading Issued', state: 'pending' },
-                { label: 'Shipment Delivered', state: 'pending' },
-              ].map((st, idx) => (
-                <div
-                  key={st.label}
-                  className={`border p-3 text-xs ${
-                    st.state === 'done'
-                      ? 'border-[#B8D6C1] bg-[#EEF5F0]'
-                      : st.state === 'active'
-                        ? 'border-[#D94E28] bg-[#FDF4ED]'
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {[
+                  { label: 'Shipment Created', done: true },
+                  {
+                    label: 'Freight Forwarder Assigned',
+                    done: stakeholders.some((s) => s.shipmentId === shipments[0].id && s.role === 'freight_forwarder'),
+                  },
+                  { label: 'Logistics Plan Confirmed', done: Boolean(aiPlans[shipments[0].id]) },
+                  { label: 'Documentation', done: documents.some((d) => d.shipmentId === shipments[0].id) },
+                  { label: 'Customs Clearance', done: shipments[0].status === 'Cleared' },
+                  { label: 'Booking Confirmed', done: shipments[0].status === 'Booking Confirmed' || shipments[0].status === 'In Transit' || shipments[0].status === 'Cleared' },
+                  { label: 'In Transit', done: shipments[0].status === 'In Transit' || shipments[0].status === 'Cleared' },
+                  { label: 'Cleared / Delivered', done: shipments[0].status === 'Cleared' },
+                ].map((st, idx) => (
+                  <div
+                    key={st.label}
+                    className={`border p-3 text-xs ${
+                      st.done
+                        ? 'border-[#B8D6C1] bg-[#EEF5F0]'
                         : 'border-[#DDD8D0] bg-[#FAF8F5] text-[#77736D]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between font-mono text-[10px]">
-                    <span>0{idx + 1}</span>
-                    {st.state === 'done' && <CheckCircle2 className="h-3.5 w-3.5 text-[#1E5631]" />}
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-mono text-[10px]">
+                      <span>0{idx + 1}</span>
+                      {st.done && <CheckCircle2 className="h-3.5 w-3.5 text-[#1E5631]" />}
+                    </div>
+                    <p className="mt-1 font-medium text-[#1A1A1A] leading-snug">{st.label}</p>
                   </div>
-                  <p className="mt-1 font-medium text-[#1A1A1A] leading-snug">{st.label}</p>
-                </div>
-              ))}
-            </div>
-          </section>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Shipment Tracking Map */}
           {trackedShipment && mapData && (
@@ -240,14 +258,21 @@ export const ExporterDashboard: React.FC = () => {
                   AI Planning Recommendations
                 </h2>
               </div>
-              <Link
-                to={`/shipments/${shipments[0]?.id ?? 'shp-101'}/planning`}
-                className="text-xs font-medium text-[#1A1A1A] hover:text-[#D94E28] underline underline-offset-4"
-              >
-                View approved routes
-              </Link>
+              {shipments[0] && (
+                <Link
+                  to={`/shipments/${shipments[0].id}/planning`}
+                  className="text-xs font-medium text-[#1A1A1A] hover:text-[#D94E28] underline underline-offset-4"
+                >
+                  View approved routes
+                </Link>
+              )}
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {planEntries.length === 0 && (
+                <p className="p-5 text-xs text-[#77736D]">
+                  No logistics plans generated yet. Create a shipment to view corridor and port analysis.
+                </p>
+              )}
               {planEntries.map((plan) => {
                 const shp = shipments.find((s) => s.id === plan.shipmentId);
                 const topRoute = plan.routes.find((r) => r.recommended) ?? plan.routes[0];
@@ -297,7 +322,13 @@ export const ExporterDashboard: React.FC = () => {
                 Full timeline
               </Link>
             </div>
-            <ActivityTimeline events={activities.slice(0, 4)} />
+            {activities.length === 0 ? (
+              <div className="border border-[#DDD8D0] bg-white p-5 text-xs text-[#77736D]">
+                No shipment activity yet. Actions on shipments, documents, and providers will be logged here.
+              </div>
+            ) : (
+              <ActivityTimeline events={activities.slice(0, 4)} />
+            )}
           </section>
         </div>
 
@@ -314,6 +345,9 @@ export const ExporterDashboard: React.FC = () => {
               </Link>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {exporterTasks.length === 0 && (
+                <p className="p-4 text-xs text-[#77736D]">No pending tasks yet.</p>
+              )}
               {exporterTasks.map((task) => (
                 <div key={task.id} className="p-4 space-y-2">
                   <div className="flex items-center justify-between gap-2">
@@ -349,6 +383,9 @@ export const ExporterDashboard: React.FC = () => {
               </Link>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {documents.length === 0 && (
+                <p className="p-4 text-xs text-[#77736D]">No documents uploaded yet.</p>
+              )}
               {documents.slice(0, 4).map((doc) => (
                 <Link
                   key={doc.id}
@@ -392,6 +429,11 @@ export const ExporterDashboard: React.FC = () => {
               </Link>
             </div>
             <div className="divide-y divide-[#DDD8D0]">
+              {stakeholders.length === 0 && (
+                <p className="p-4 text-xs text-[#77736D]">
+                  No assigned providers yet. Browse the Service Provider Directory to send requests.
+                </p>
+              )}
               {stakeholders.slice(0, 4).map((stk) => (
                 <div
                   key={stk.id}

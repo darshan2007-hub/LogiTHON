@@ -11,7 +11,8 @@ interface DocumentUploadProps {
     type: DocumentItem['type'];
     fileName: string;
     fileSize: string;
-  }) => void;
+    file?: File;
+  }) => Promise<unknown> | unknown;
 }
 
 const DOC_TYPES: DocumentItem['type'][] = [
@@ -27,6 +28,14 @@ const DOC_TYPES: DocumentItem['type'][] = [
   'Proof of Delivery',
   'Shipping Instructions',
   'Cargo Manifest',
+  'Air Waybill (AWB)',
+  'Master Air Waybill (MAWB)',
+  'House Air Waybill (HAWB)',
+  'Dangerous Goods Declaration',
+  'Security Screening Certificate',
+  'Air Cargo Acceptance Receipt',
+  'Flight Booking Confirmation',
+  'Cargo Loading Confirmation',
 ];
 
 export const DocumentUpload: React.FC<DocumentUploadProps> = ({
@@ -43,37 +52,55 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
   const [selectedFile, setSelectedFile] = useState<{
     name: string;
     size: string;
+    raw: File;
   } | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const handleFilePick = (file?: File) => {
+    setUploadError(null);
     if (!file) return;
-    const kb = Math.max(12, Math.round(file.size / 1024));
+    const kb = Math.max(1, Math.round(file.size / 1024));
     setSelectedFile({
       name: file.name,
       size: kb > 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`,
+      raw: file,
     });
     if (!docName.trim()) {
       setDocName(file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '));
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!shipmentId) return;
-    const fileName =
-      selectedFile?.name ??
-      `${docType.replace(/\s+/g, '_')}_${Date.now().toString().slice(-4)}.pdf`;
-    const fileSize = selectedFile?.size ?? '340 KB';
-    onUpload({
-      shipmentId,
-      name: docName.trim() || `${docType} — Uploaded`,
-      type: docType,
-      fileName,
-      fileSize,
-    });
-    setDocName('');
-    setSelectedFile(null);
+    setUploadError(null);
+    if (!shipmentId) {
+      setUploadError('Select a target shipment before uploading.');
+      return;
+    }
+    if (!selectedFile?.raw) {
+      setUploadError('Choose a real file (PDF, DOCX, XLSX, PNG, JPG, or TXT) to upload.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onUpload({
+        shipmentId,
+        name: docName.trim() || `${docType} — Uploaded`,
+        type: docType,
+        fileName: selectedFile.name,
+        fileSize: selectedFile.size,
+        file: selectedFile.raw,
+      });
+      setDocName('');
+      setSelectedFile(null);
+      if (inputRef.current) inputRef.current.value = '';
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : 'Document upload failed.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -185,12 +212,19 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         )}
       </div>
 
+      {uploadError && (
+        <div className="rounded-sm border border-[#EBBAB0] bg-[#FDF0ED] px-3 py-2 text-xs text-[#B42318]">
+          {uploadError}
+        </div>
+      )}
+
       <div className="flex items-center justify-end gap-3">
         <button
           type="submit"
-          className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BD411F] active:scale-[0.98] transition-all"
+          disabled={submitting}
+          className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BD411F] active:scale-[0.98] disabled:opacity-50 transition-all"
         >
-          Upload to Shipment Workspace
+          {submitting ? 'Uploading binary file...' : 'Upload to Shipment Workspace'}
         </button>
       </div>
     </form>

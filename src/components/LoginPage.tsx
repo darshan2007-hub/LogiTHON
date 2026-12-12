@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { STAKEHOLDERS, StakeholderId } from '../data/shipmentData';
+import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowRight,
@@ -9,104 +9,47 @@ import {
   Mail,
   Ship,
 } from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import { StakeholderRole } from '../types';
 
 interface LoginPageProps {
-  onLoginSuccess: (role: StakeholderId, email: string) => void;
+  onLoginSuccess: (role: StakeholderRole) => void;
   onReplayIntro: () => void;
-}
-
-interface DemoAccount {
-  role: StakeholderId;
-  label: string;
-  email: string;
-  password: string;
-  acceptedDomains: string[];
-}
-
-const DEMO_ACCOUNTS: DemoAccount[] = [
-  {
-    role: 'exporter',
-    label: 'Exporter',
-    email: 'demo@exporter.com',
-    password: 'demo1234',
-    acceptedDomains: ['@exporter.com', '@expoter.com'],
-  },
-  {
-    role: 'forwarder',
-    label: 'Freight Forwarder',
-    email: 'demo@forwarder.com',
-    password: 'demo1234',
-    acceptedDomains: ['@forwarder.com', '@forwader.com'],
-  },
-  {
-    role: 'transporter',
-    label: 'Transporter',
-    email: 'demo@transporter.com',
-    password: 'demo1234',
-    acceptedDomains: ['@transporter.com', '@transporte.com'],
-  },
-  {
-    role: 'customs',
-    label: 'Customs Broker',
-    email: 'demo@customs.com',
-    password: 'demo1234',
-    acceptedDomains: ['@customs.com'],
-  },
-  {
-    role: 'shipping_line',
-    label: 'Shipping Line',
-    email: 'demo@shippingline.com',
-    password: 'demo1234',
-    acceptedDomains: ['@shippingline.com'],
-  },
-  {
-    role: 'warehouse',
-    label: 'Warehouse Provider',
-    email: 'demo@warehouse.com',
-    password: 'demo1234',
-    acceptedDomains: ['@warehouse.com'],
-  },
-];
-
-function resolveAccountFromEmail(rawEmail: string): DemoAccount | undefined {
-  const normalized = rawEmail.trim().toLowerCase();
-  return DEMO_ACCOUNTS.find((acc) =>
-    acc.acceptedDomains.some((domain) => normalized.endsWith(domain))
-  );
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({
   onLoginSuccess,
   onReplayIntro,
 }) => {
+  const { login } = useApp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  const matchedAccount = resolveAccountFromEmail(email);
-  const matchedStakeholder = matchedAccount
-    ? STAKEHOLDERS.find((s) => s.id === matchedAccount.role)
-    : undefined;
-
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
 
-    const account = resolveAccountFromEmail(email);
-    if (!account) {
+    if (!email.trim() || !password) {
+      setError('Enter both your registered work email and password.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const role = await login(email.trim(), password);
+      onLoginSuccess(role);
+    } catch (err) {
       setError(
-        'Unrecognized domain. Use an ID ending with @exporter.com, @forwarder.com, @transporter.com, @customs.com, @shippingline.com, or @warehouse.com.'
+        err instanceof Error
+          ? err.message
+          : 'Unable to sign in. Check your credentials or register a new account.'
       );
-      return;
+    } finally {
+      setSubmitting(false);
     }
-
-    if (password !== account.password) {
-      setError('Invalid password. For testing, use demo password: demo1234');
-      return;
-    }
-
-    onLoginSuccess(account.role, email.trim());
   };
 
   return (
@@ -150,12 +93,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           <h1 className="font-display text-5xl sm:text-6xl xl:text-7xl font-extrabold uppercase leading-[0.88]">
             ONE SHIPMENT.
             <br />
-            SIX STAKEHOLDERS.
+            MULTI-MODAL SEA &amp; AIR LOGISTICS.
             <br />
             ONE LOGIN.
           </h1>
           <p className="text-sm sm:text-base text-[#F5F4F0]/75 mt-5 max-w-md leading-relaxed">
-            Your login ID automatically routes you to your organization&apos;s scoped LogiConnect portal—with role-specific milestones, documents, and handoff approvals.
+            Sign in with your organization account to access your scoped LogiConnect portal—with role-specific milestones, documents, and handoff approvals.
           </p>
         </div>
 
@@ -164,7 +107,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         </div>
       </div>
 
-      {/* Right Warm Ivory Login Panel — Strictly Login ID + Password */}
+      {/* Right Warm Ivory Login Panel */}
       <div className="lg:col-span-6 bg-[#F5F4F0] text-[#050A14] flex flex-col justify-center p-6 sm:p-12 lg:p-16 bg-grid-light">
         <div className="max-w-md w-full mx-auto">
           <div className="border-b border-[#050A14]/20 pb-5">
@@ -178,19 +121,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
           <form onSubmit={handleSubmit} className="mt-7 space-y-5">
             <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label
-                  htmlFor="login-email"
-                  className="font-mono-tech text-[10px] uppercase tracking-[0.16em] text-[#050A14]/65"
-                >
-                  LOGIN ID (WORK EMAIL)
-                </label>
-                {matchedStakeholder && (
-                  <span className="font-mono-tech text-[10px] uppercase text-[#0052CC] font-semibold">
-                    ROLE: {matchedStakeholder.shortName}
-                  </span>
-                )}
-              </div>
+              <label
+                htmlFor="login-email"
+                className="block font-mono-tech text-[10px] uppercase tracking-[0.16em] text-[#050A14]/65 mb-1.5"
+              >
+                WORK EMAIL
+              </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-[#050A14]/45 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
@@ -203,7 +139,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     setError('');
                   }}
                   className="w-full pl-10 pr-4 py-3.5 bg-white border border-[#050A14]/25 text-sm text-[#050A14] focus:outline-none focus:border-[#0052CC]"
-                  placeholder="demo@exporter.com"
+                  placeholder="name@company.com"
                 />
               </div>
             </div>
@@ -227,7 +163,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     setError('');
                   }}
                   className="w-full pl-10 pr-11 py-3.5 bg-white border border-[#050A14]/25 text-sm text-[#050A14] focus:outline-none focus:border-[#0052CC]"
-                  placeholder="Enter password"
+                  placeholder="Enter your password"
                 />
                 <button
                   type="button"
@@ -248,12 +184,23 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
             <button
               type="submit"
-              className="w-full py-4 bg-[#0052CC] hover:bg-[#1D6FF2] text-white font-mono-tech text-xs uppercase tracking-[0.18em] font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              disabled={submitting}
+              className="w-full py-4 bg-[#0052CC] hover:bg-[#1D6FF2] disabled:opacity-60 text-white font-mono-tech text-xs uppercase tracking-[0.18em] font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
-              Sign In
+              {submitting ? 'Signing In...' : 'Sign In'}
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
+
+          <div className="mt-6 border-t border-[#050A14]/15 pt-5 flex items-center justify-between text-xs text-[#050A14]/75">
+            <span>New organization on LogiConnect?</span>
+            <Link
+              to="/register"
+              className="font-semibold text-[#0052CC] underline underline-offset-4 hover:text-[#050A14]"
+            >
+              Register Workspace →
+            </Link>
+          </div>
         </div>
       </div>
     </div>

@@ -7,6 +7,11 @@ export const ROLE_LABELS: Record<StakeholderRole, string> = {
   customs: 'Customs Broker',
   shipping_liner: 'Shipping Line',
   warehouse: 'Warehouse Provider',
+  airline: 'Airline Carrier',
+  ground_handler: 'Air Terminal / Ground Handler',
+  destination_agent: 'Destination Agent',
+  importer: 'Importer / Consignee',
+  admin: 'Platform Administrator',
 };
 
 export const ROLE_DESCRIPTIONS: Record<StakeholderRole, string> = {
@@ -22,6 +27,16 @@ export const ROLE_DESCRIPTIONS: Record<StakeholderRole, string> = {
     'Manages vessel booking requests, container allocation, sailings, and Bill of Lading.',
   warehouse:
     'Handles cargo receiving, bonded/temperature-controlled storage, release orders, and CFS tally documents.',
+  airline:
+    'Operates air freight flights, confirms aircraft space, issues Master Air Waybills (MAWB), and records loading/flight departures.',
+  ground_handler:
+    'Manages airport cargo terminal receiving, X-Ray/ETD security screening, ULD build-up, and aircraft loading confirmations.',
+  destination_agent:
+    'Handles destination airport receiving, import terminal clearance release, and consignee delivery.',
+  importer:
+    'Authorized consignee desk monitoring arrival notices, import clearance, cargo release, and final delivery.',
+  admin:
+    'Governance administrator desk reviewing logistics provider verification filings and platform compliance.',
 };
 
 export function formatWeight(kg: number): string {

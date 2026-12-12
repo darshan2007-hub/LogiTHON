@@ -15,6 +15,7 @@ import { StatusBadge } from '../../components/common/StatusBadge';
 import { ConfirmationModal } from '../../components/common/ConfirmationModal';
 import { EmptyState } from '../../components/common/EmptyState';
 import { DocumentStatus, ExtractedField } from '../../types';
+import { fetchDocumentDownloadBlobApi } from '../../services/ecosystemApi';
 import { downloadTextFile } from '../../utils/formatters';
 import { canReviewDocuments } from '../../utils/permissions';
 
@@ -92,16 +93,31 @@ export const DocumentReviewPage: React.FC = () => {
     );
   };
 
-  const handleDownload = () => {
-    const content = [
-      `Document: ${doc.name} (${doc.type})`,
-      `Shipment: ${doc.shipmentRef}`,
-      `Status: ${doc.reviewStatus}`,
-      `Reviewer Notes: ${reviewerNotes}`,
-      '',
-      ...editableFields.map((f) => `${f.label}: ${f.value || '[MISSING]'}`),
-    ].join('\n');
-    downloadTextFile(`${doc.shipmentRef}_${doc.type.replace(/\s+/g, '_')}_verified.txt`, content);
+  const handleDownload = async () => {
+    try {
+      const { blob, filename } = await fetchDocumentDownloadBlobApi(
+        user.id,
+        user.role,
+        doc.id,
+        false
+      );
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename || doc.fileName;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      const content = [
+        `Document: ${doc.name} (${doc.type})`,
+        `Shipment: ${doc.shipmentRef}`,
+        `Status: ${doc.reviewStatus}`,
+        `Reviewer Notes: ${reviewerNotes}`,
+        '',
+        ...editableFields.map((f) => `${f.label}: ${f.value || '[MISSING]'}`),
+      ].join('\n');
+      downloadTextFile(`${doc.shipmentRef}_${doc.type.replace(/\s+/g, '_')}_verified.txt`, content);
+    }
   };
 
   return (
@@ -297,12 +313,16 @@ export const DocumentReviewPage: React.FC = () => {
       <ConfirmationModal
         open={rejectModalOpen}
         title="Reject Shipping Document?"
-        description={`Rejecting ${doc.name} will flag ${doc.shipmentRef} for exporter re-submission and record the rejection in the activity timeline.`}
+        description={`Rejecting ${doc.name} will flag ${doc.shipmentRef}, persist your rejection reason, and notify the document owner for re-submission.`}
         confirmLabel="Confirm Rejection"
         destructive
         onCancel={() => setRejectModalOpen(false)}
         onConfirm={() => {
-          updateDocumentStatus(doc.id, 'Rejected', reviewerNotes);
+          void updateDocumentStatus(
+            doc.id,
+            'Rejected',
+            reviewerNotes.trim() || 'Document rejected during compliance review — please re-upload corrected version.'
+          );
           setRejectModalOpen(false);
         }}
       />

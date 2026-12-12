@@ -8,26 +8,32 @@ export const WarehouseOperationsPage: React.FC = () => {
   const shipments = ecosystemOverview?.shipments ?? [];
   const warehouseOps = ecosystemOverview?.warehouse_operations ?? [];
 
-  const [shipmentId, setShipmentId] = useState(shipments[0]?.shipment_id || 'EXP-2026-0418');
+  const [shipmentId, setShipmentId] = useState(shipments[0]?.shipment_id || '');
   const [operationType, setOperationType] = useState<
     'cargo_receiving' | 'storage_update' | 'cargo_release'
   >('cargo_receiving');
-  const [bayLocation, setBayLocation] = useState('Ennore Cold-Bay C2');
-  const [packagesReceived, setPackagesReceived] = useState('360');
-  const [temperatureC, setTemperatureC] = useState('16.5');
-  const [humidityPct, setHumidityPct] = useState('52');
+  const [bayLocation, setBayLocation] = useState('');
+  const [packagesReceived, setPackagesReceived] = useState('');
+  const [temperatureC, setTemperatureC] = useState('');
+  const [humidityPct, setHumidityPct] = useState('');
   const [storageStatus, setStorageStatus] = useState<
     'awaiting_cargo' | 'received' | 'in_storage' | 'released'
   >('received');
   const [remarks, setRemarks] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const activeShipmentId = shipmentId || shipments[0]?.shipment_id || '';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!activeShipmentId) {
+      addToast({ title: 'No shipment assigned yet', variant: 'warning' });
+      return;
+    }
     setSubmitting(true);
     try {
       await recordWarehouseOperationApi(user.id, user.role, {
-        shipment_id: shipmentId,
+        shipment_id: activeShipmentId,
         operation_type: operationType,
         bay_location: bayLocation,
         packages_received: Number(packagesReceived) || 0,
@@ -95,7 +101,7 @@ export const WarehouseOperationsPage: React.FC = () => {
               className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-xs"
             >
               {shipments.length === 0 ? (
-                <option value="EXP-2026-0418">EXP-2026-0418</option>
+                <option value="">No shipments assigned yet</option>
               ) : (
                 shipments.map((s) => (
                   <option key={s.shipment_id} value={s.shipment_id}>

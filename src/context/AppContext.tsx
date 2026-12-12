@@ -2,7 +2,6 @@ import React, { createContext, useContext, useState, useCallback, useEffect } fr
 import {
   analyzeBackendBlockers,
   checkBackendHealth,
-  createBackendTask,
   ensureBackendShipmentSeeded,
   generateBackendPlan,
   runBackendCoordinationCycle,
@@ -11,10 +10,21 @@ import {
 import { triggerDocumentAutomation } from '../services/automationApi';
 import {
   createEcosystemShipmentApi,
+  createShipmentTaskApi,
   fetchEcosystemOverview,
-  registerEcosystemProvider,
-  resolveEmailPersonaOverride,
-  toBackendRole,
+  fromBackendRole,
+  loginUserApi,
+  registerUserApi,
+  respondServiceRequestApi,
+  reviewEcosystemDocumentApi,
+  saveCarrierBookingApi,
+  saveContainerAllocationApi,
+  saveCustomsClearanceApi,
+  setSessionAuthToken,
+  updateMilestoneApi,
+  updateProfileApi,
+  updateShipmentTaskApi,
+  uploadEcosystemDocumentBinaryApi,
 } from '../services/ecosystemApi';
 import {
   ActivityEvent,
@@ -31,14 +41,16 @@ import {
   DocumentItem,
   DocumentStatus,
   EcosystemOverviewResponse,
+  EcosystemShipmentRecord,
   FreightQuotation,
   InvitationStatus,
   LogisticsTask,
-  ProviderCategory,
   SailingStatus,
   Shipment,
+  ShipmentMilestoneStage,
   ShipmentStakeholder,
   ShipmentStatus,
+  ShipmentTransportMode,
   StakeholderRole,
   TaskStatus,
   ToastMessage,
@@ -49,7 +61,7 @@ import {
 } from '../types';
 import {
   AI_PLANS,
-  DEMO_PROFILES,
+  createBlankProfile,
   INITIAL_ACTIVITIES,
   INITIAL_ALERTS,
   INITIAL_CHECKLISTS,
@@ -71,24 +83,37 @@ import {
 interface AppContextValue {
   isAuthenticated: boolean;
   user: UserProfile;
-  login: (email: string, role?: StakeholderRole, remember?: boolean) => void;
+  login: (email: string, password: string, remember?: boolean) => Promise<StakeholderRole>;
   register: (payload: {
     name: string;
     email: string;
+    password: string;
     company: string;
     title: string;
     phone: string;
     location: string;
+    country?: string;
     role: StakeholderRole;
-  }) => void;
+    services_offered?: string[];
+    supported_modes?: ShipmentTransportMode[];
+    trade_lanes?: string[];
+    supported_cargo_types?: string[];
+    available_vehicle_types?: string[];
+    max_vehicle_capacity_kg?: number;
+    is_available?: boolean;
+    availability_note?: string;
+  }) => Promise<StakeholderRole>;
   logout: () => void;
   switchRole: (role: StakeholderRole) => void;
-  updateProfile: (updates: Partial<UserProfile>) => void;
+  updateProfile: (updates: Partial<UserProfile>) => Promise<void>;
 
   shipments: Shipment[];
   createShipment: (
     data: Omit<Shipment, 'id' | 'status' | 'lastUpdated' | 'createdAt'>
   ) => Shipment;
+  createEcosystemShipment: (
+    data: Omit<Shipment, 'id' | 'status' | 'lastUpdated' | 'createdAt'>
+  ) => Promise<EcosystemShipmentRecord>;
   updateShipmentStatus: (shipmentId: string, status: ShipmentStatus) => void;
 
   stakeholders: ShipmentStakeholder[];
@@ -111,21 +136,22 @@ interface AppContextValue {
     type: DocumentItem['type'];
     fileName: string;
     fileSize: string;
-  }) => DocumentItem;
+    file?: File;
+  }) => Promise<DocumentItem | void> | DocumentItem;
   processDocument: (docId: string) => void;
   updateDocumentFields: (
     docId: string,
     fields: DocumentItem['extractedFields'],
     reviewerNotes?: string
   ) => void;
-  updateDocumentStatus: (docId: string, status: DocumentStatus, notes?: string) => void;
+  updateDocumentStatus: (docId: string, status: DocumentStatus, notes?: string) => Promise<void> | void;
 
   tasks: LogisticsTask[];
   createTask: (
     payload: Omit<LogisticsTask, 'id' | 'createdAt' | 'shipmentRef'>
-  ) => void;
-  updateTask: (taskId: string, updates: Partial<LogisticsTask>) => void;
-  updateTaskStatus: (taskId: string, status: TaskStatus) => void;
+  ) => Promise<void> | void;
+  updateTask: (taskId: string, updates: Partial<LogisticsTask>) => Promise<void> | void;
+  updateTaskStatus: (taskId: string, status: TaskStatus) => Promise<void> | void;
 
   activities: ActivityEvent[];
   aiPlans: Record<string, AIPlan>;
@@ -183,7 +209,18 @@ interface AppContextValue {
     status: ClearanceStatus,
     notes?: string,
     pendingRequirement?: string
-  ) => void;
+  ) => Promise<void> | void;
+  saveShipmentClearance: (
+    shipmentId: string,
+    payload: {
+      declarationRef?: string;
+      hsCode?: string;
+      commercialValue?: string;
+      status: ClearanceStatus;
+      pendingRequirement?: string;
+      notes?: string;
+    }
+  ) => Promise<void>;
 
   // Shipping Line Operations
   bookings: BookingRequest[];
@@ -191,7 +228,7 @@ interface AppContextValue {
     bookingId: string,
     status: BookingRequest['status'],
     remarks?: string
-  ) => void;
+  ) => Promise<void> | void;
   containers: ContainerAllocation[];
   saveContainerAllocation: (payload: {
     id?: string;
@@ -204,7 +241,7 @@ interface AppContextValue {
     allocationDate: string;
     gateInDeadline: string;
     remarks: string;
-  }) => void;
+  }) => Promise<void> | void;
   vessels: VesselSailing[];
   updateVesselStatus: (vesselId: string, status: SailingStatus) => void;
   billOfLadings: BillOfLadingRecord[];
@@ -228,7 +265,7 @@ function nowStamp(): { date: string; time: string; full: string } {
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const [user, setUser] = useState<UserProfile>(DEMO_PROFILES.exporter);
+  const [user, setUser] = useState<UserProfile>(() => createBlankProfile('exporter'));
   const [shipments, setShipments] = useState<Shipment[]>(INITIAL_SHIPMENTS);
   const [stakeholders, setStakeholders] = useState<ShipmentStakeholder[]>(INITIAL_STAKEHOLDERS);
   const [documents, setDocuments] = useState<DocumentItem[]>(INITIAL_DOCUMENTS);
@@ -260,15 +297,342 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const overview = await fetchEcosystemOverview(user.id, user.role);
       setEcosystemOverview(overview);
+
+      // Sync real backend ecosystem records into core workspace collections
+      if (overview.shipments) {
+        const mappedShipments: Shipment[] = overview.shipments.map((s) => ({
+          id: s.shipment_id,
+          reference: s.shipment_id,
+          name: s.shipment_name,
+          originCountry: s.origin.split(',').slice(-1)[0]?.trim() || 'India',
+          originLocation: s.origin,
+          originPort: s.origin_port,
+          destinationCountry: s.destination.split(',').slice(-1)[0]?.trim() || '',
+          destinationLocation: s.destination,
+          destinationPort: s.destination_port,
+          transportMode: s.transport_mode === 'AIR_FREIGHT' ? 'Air Freight' : 'Sea Freight',
+          cargoCategory: s.cargo_type,
+          cargoDescription: s.cargo_name,
+          quantity: `${s.packages_count ?? 1} ${s.container_type}`,
+          packagesCount: s.packages_count ?? undefined,
+          weightKg: s.gross_weight_kg,
+          chargeableWeightKg: s.chargeable_weight_kg ?? undefined,
+          dimensionsCm: s.dimensions_cm ?? undefined,
+          volumeCbm: Number(((s.gross_weight_kg || 1000) / 500).toFixed(1)),
+          packagingType: s.container_type,
+          hsCode: s.hs_code,
+          incoterms: s.transport_mode === 'AIR_FREIGHT' ? 'CIF' : 'FOB',
+          expectedDeparture: s.cargo_ready_date || s.required_service_date,
+          expectedArrival: s.required_service_date,
+          cargoReadyDate: s.cargo_ready_date ?? undefined,
+          serviceModeDetail: s.service_mode_detail ?? undefined,
+          containerQuantity: s.container_quantity ?? undefined,
+          preferredVesselDate: s.preferred_vessel_date ?? undefined,
+          preferredFlightDate: s.preferred_flight_date ?? undefined,
+          assignedVehicleNumber: s.assigned_vehicle_number ?? undefined,
+          shipperDetails: s.shipper_details ?? s.exporter_name,
+          consigneeDetails: s.consignee_details ?? undefined,
+          isDangerousGoods: s.is_dangerous_goods,
+          dgUnNumber: s.dg_un_number ?? undefined,
+          specialRequirements: s.special_handling ? [s.special_handling] : [],
+          specialInstructions: s.additional_instructions || s.special_handling || '',
+          forwarderCompany: s.assigned_providers?.freight_forwarder?.company_name,
+          exporterCompany: s.exporter_name,
+          status:
+            s.current_milestone === 'SHIPMENT_CREATED' || s.current_milestone === 'AIR_SHIPMENT_CREATED'
+              ? 'Planning'
+              : s.current_milestone.includes('CUSTOMS')
+                ? 'Customs Review'
+                : s.current_milestone.includes('BOOKING')
+                  ? 'Booking Confirmed'
+                  : s.current_milestone.includes('DELIVERED') || s.current_milestone.includes('CLOSED')
+                    ? 'Cleared'
+                    : 'In Transit',
+          preferredPorts: `${s.origin_port} -> ${s.destination_port}`,
+          notes: s.special_handling ?? '',
+          lastUpdated: s.updated_at.slice(0, 16).replace('T', ' '),
+          createdAt: s.created_at.slice(0, 10),
+        }));
+        setShipments(mappedShipments);
+
+        const mappedDocs: DocumentItem[] = (overview.documents ?? []).map((d) => ({
+          id: d.document_id,
+          shipmentId: d.shipment_id,
+          shipmentRef: d.shipment_id,
+          name: `${d.document_type.replace(/_/g, ' ')} — ${d.file_name}`,
+          type: (d.document_type
+            .split('_')
+            .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+            .join(' ') as DocumentItem['type']),
+          fileName: d.file_name,
+          fileSize: `${Math.max(1, Math.round(d.file_size_bytes / 1024))} KB`,
+          uploadDate: d.uploaded_at.slice(0, 10),
+          uploadedBy: d.uploaded_by_name,
+          uploadedByRole: fromBackendRole(d.uploaded_by_role),
+          processingStatus: d.status === 'REJECTED' ? 'Flagged' : 'Completed',
+          validationStatus: d.status === 'REJECTED' ? 'Issues Found' : 'Passed',
+          reviewStatus:
+            d.status === 'APPROVED'
+              ? 'Approved'
+              : d.status === 'REJECTED'
+                ? 'Rejected'
+                : d.status === 'UNDER_REVIEW'
+                  ? 'Needs Review'
+                  : 'Uploaded',
+          missingFields: [],
+          errors: d.review_note && d.status === 'REJECTED' ? [d.review_note] : [],
+          extractedFields: d.summary
+            ? [
+                {
+                  key: 'summary',
+                  label: 'Document Summary',
+                  value: d.summary,
+                  confidence: 95,
+                  status: 'matched',
+                },
+              ]
+            : [],
+          reviewerNotes: d.review_note || undefined,
+        }));
+        setDocuments(mappedDocs);
+
+        const mappedActivities: ActivityEvent[] = (overview.activity ?? []).map((act) => ({
+          id: act.activity_id,
+          shipmentId: act.shipment_id,
+          shipmentRef: act.shipment_id,
+          type: 'task_updated',
+          title: act.action.replace(/_/g, ' '),
+          description: act.description,
+          date: act.created_at.slice(0, 10),
+          time: act.created_at.slice(11, 16),
+          actorName: act.actor_name,
+          actorRole: fromBackendRole(act.actor_role),
+          actorCompany: act.actor_name,
+        }));
+        setActivities(mappedActivities);
+
+        const mappedQuotes: FreightQuotation[] = (overview.quotations ?? []).map((q) => {
+          const shp = overview.shipments.find((s) => s.shipment_id === q.shipment_id);
+          return {
+            id: q.quotation_id,
+            shipmentId: q.shipment_id,
+            shipmentRef: q.shipment_id,
+            exporterName: shp?.exporter_name ?? '',
+            cargoType: shp?.cargo_type ?? 'General Cargo',
+            origin: shp?.origin_port ?? '',
+            destination: shp?.destination_port ?? '',
+            weightKg: shp?.gross_weight_kg ?? 0,
+            requiredDelivery: shp?.required_service_date ?? q.validity_until,
+            estimatedCost: `${q.currency} ${q.total_cost.toLocaleString()}`,
+            transitDays: q.transit_time_days,
+            status: q.status === 'accepted' ? 'Sent' : 'Prepared',
+            notes: q.service_details,
+          };
+        });
+        setQuotations(mappedQuotes);
+
+        const mappedClearances: ClearanceRecord[] = (overview.customs_clearances ?? []).map((c) => ({
+          id: c.clearance_id,
+          shipmentId: c.shipment_id,
+          shipmentRef: c.shipment_id,
+          exporter: c.exporter_name,
+          cargo: c.cargo,
+          hsCode: c.hs_code,
+          commercialValue: c.commercial_value,
+          destination: c.destination,
+          declarationRef: c.declaration_ref,
+          submissionDate: c.submission_date,
+          status: c.status,
+          pendingRequirement: c.pending_requirement,
+          clearanceDate: c.clearance_date,
+          notes: c.notes,
+        }));
+        setClearances(mappedClearances);
+
+        const mappedContainers: ContainerAllocation[] = (overview.container_allocations ?? []).map((c) => ({
+          id: c.container_id,
+          shipmentId: c.shipment_id,
+          shipmentRef: c.shipment_id,
+          bookingRef: c.booking_ref,
+          containerNumber: c.container_number,
+          containerType: (c.container_type as ContainerSizeType) || '40FT High Cube',
+          capacity: c.capacity,
+          allocationStatus: c.allocation_status,
+          gateInStatus: c.gate_in_status,
+          allocationDate: c.allocation_date,
+          gateInDeadline: c.gate_in_deadline,
+          remarks: c.remarks,
+        }));
+        setContainers(mappedContainers);
+
+        const mappedBookings: BookingRequest[] = [];
+        for (const req of overview.service_requests ?? []) {
+          if (req.service_category !== 'shipping_line_booking') continue;
+          const shp = overview.shipments.find((s) => s.shipment_id === req.shipment_id);
+          mappedBookings.push({
+            id: req.request_id,
+            bookingRef: `REQ-${req.request_id.slice(-6)}`,
+            shipmentId: req.shipment_id,
+            shipmentRef: req.shipment_id,
+            exporter: shp?.exporter_name ?? '',
+            forwarder: shp?.assigned_providers?.freight_forwarder?.company_name ?? 'Exporter Direct',
+            cargoDescription: req.cargo_summary || shp?.cargo_name || '',
+            weightKg: shp?.gross_weight_kg ?? 0,
+            packages: shp ? `${shp.packages_count ?? 1} ${shp.container_type}` : '—',
+            originPort: req.origin || shp?.origin_port || '—',
+            destinationPort: req.destination || shp?.destination_port || '—',
+            preferredSailingDate: req.required_service_date,
+            containerType: (shp?.container_type as ContainerSizeType) || '20FT Standard',
+            specialInstructions: req.additional_instructions || '',
+            status:
+              req.status === 'accepted'
+                ? 'Confirmed'
+                : req.status === 'rejected'
+                  ? 'Rejected'
+                  : req.status === 'info_requested'
+                    ? 'Info Requested'
+                    : 'Pending',
+            remarks: req.provider_response_note || undefined,
+          });
+        }
+        for (const cb of overview.carrier_bookings ?? []) {
+          if (cb.mode !== 'SEA_FREIGHT') continue;
+          const shp = overview.shipments.find((s) => s.shipment_id === cb.shipment_id);
+          mappedBookings.push({
+            id: cb.booking_id,
+            bookingRef: cb.booking_reference,
+            shipmentId: cb.shipment_id,
+            shipmentRef: cb.shipment_id,
+            exporter: shp?.exporter_name ?? '',
+            forwarder: cb.confirmed_by_name,
+            cargoDescription: shp?.cargo_name ?? '',
+            weightKg: shp?.gross_weight_kg ?? 0,
+            packages: cb.container_or_space_details || shp?.container_type || '—',
+            originPort: cb.origin_port,
+            destinationPort: cb.destination_port,
+            preferredSailingDate: cb.scheduled_departure,
+            containerType: (shp?.container_type as ContainerSizeType) || '20FT Standard',
+            specialInstructions: cb.notes || '',
+            status:
+              cb.booking_status === 'confirmed'
+                ? 'Confirmed'
+                : cb.booking_status === 'cancelled'
+                  ? 'Rejected'
+                  : 'Pending',
+            remarks: cb.notes || cb.source_label,
+          });
+        }
+        setBookings(mappedBookings);
+
+        const mappedVessels: VesselSailing[] = (overview.carrier_bookings ?? [])
+          .filter((cb) => cb.mode === 'SEA_FREIGHT')
+          .map((cb) => {
+            const shp = overview.shipments.find((s) => s.shipment_id === cb.shipment_id);
+            const ms = shp?.current_milestone ?? 'BOOKING_CONFIRMED';
+            const status: SailingStatus =
+              ms === 'VESSEL_DEPARTED'
+                ? 'Departed'
+                : ms === 'DESTINATION_ARRIVED' || ms === 'DELIVERED' || ms === 'SHIPMENT_CLOSED'
+                  ? 'Arrived'
+                  : cb.booking_status === 'confirmed'
+                    ? 'Booking Confirmed'
+                    : 'Scheduled';
+            return {
+              id: cb.booking_id,
+              vesselName: cb.vessel_or_flight_name || cb.carrier_name,
+              voyageNumber: cb.voyage_or_flight_number || cb.booking_reference,
+              originPort: cb.origin_port,
+              destinationPort: cb.destination_port,
+              etd: cb.scheduled_departure,
+              eta: cb.scheduled_arrival,
+              atd: ms === 'VESSEL_DEPARTED' ? cb.updated_at.slice(0, 10) : '—',
+              ata: ms === 'DESTINATION_ARRIVED' ? cb.updated_at.slice(0, 10) : '—',
+              status,
+              shipmentRefs: [cb.shipment_id],
+            };
+          });
+        setVessels(mappedVessels);
+
+        const mappedBls: BillOfLadingRecord[] = (overview.documents ?? [])
+          .filter((d) =>
+            ['bill_of_lading', 'master_bill_of_lading', 'house_bill_of_lading'].includes(
+              d.document_type
+            )
+          )
+          .map((d) => {
+            const shp = overview.shipments.find((s) => s.shipment_id === d.shipment_id);
+            const cb = (overview.carrier_bookings ?? []).find((c) => c.shipment_id === d.shipment_id);
+            const cnt = (overview.container_allocations ?? []).find((c) => c.shipment_id === d.shipment_id);
+            return {
+              id: d.document_id,
+              blNumber: `${d.document_type === 'house_bill_of_lading' ? 'HBL' : 'MBL'}-${d.document_id.slice(-6)}`,
+              shipmentId: d.shipment_id,
+              shipmentRef: d.shipment_id,
+              status:
+                d.status === 'APPROVED'
+                  ? 'Final B/L Issued'
+                  : d.status === 'UNDER_REVIEW'
+                    ? 'B/L Under Review'
+                    : 'Draft B/L',
+              shipper: shp?.shipper_details || shp?.exporter_name || d.uploaded_by_name,
+              consignee: shp?.consignee_details || shp?.destination || 'Consignee on File',
+              notifyParty: shp?.exporter_name || 'Same as Consignee',
+              vesselName: cb?.vessel_or_flight_name || 'Manual Entry',
+              voyageNumber: cb?.voyage_or_flight_number || '—',
+              portOfLoading: shp?.origin_port || '—',
+              portOfDischarge: shp?.destination_port || '—',
+              cargoDescription: shp?.cargo_name || d.file_name,
+              packages: shp ? `${shp.packages_count ?? 1} ${shp.container_type}` : '—',
+              grossWeight: shp ? `${shp.gross_weight_kg.toLocaleString()} kg` : '—',
+              containerNumber: cnt?.container_number || 'Pending Allocation',
+              freightTerms: 'FOB / Freight Collect',
+              issueDate: d.uploaded_at.slice(0, 10),
+            };
+          });
+        setBillOfLadings(mappedBls);
+
+        const mappedTasks: LogisticsTask[] = (overview.shipment_tasks ?? []).map((t) => ({
+          id: t.task_id,
+          shipmentId: t.shipment_id,
+          shipmentRef: t.shipment_id,
+          title: t.title,
+          description: t.description,
+          assignedStakeholder: t.assigned_to_name || t.assigned_role.replace(/_/g, ' '),
+          assignedRole: fromBackendRole(t.assigned_role),
+          priority: t.priority,
+          dueDate: t.due_date,
+          status: t.status,
+          createdAt: t.created_at.slice(0, 10),
+        }));
+        setTasks(mappedTasks);
+      }
     } catch {
       // Backend optional fallback
     }
   }, [user.id, user.role]);
 
   useEffect(() => {
-    if (isAuthenticated) {
+    if (!isAuthenticated) return;
+    void refreshEcosystem();
+    const timer = window.setInterval(() => {
       void refreshEcosystem();
+    }, 15000);
+    let ws: WebSocket | null = null;
+    try {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/ecosystem`);
+      ws.onmessage = () => {
+        void refreshEcosystem();
+      };
+    } catch {
+      // WebSocket upgrade optional; polling remains active
     }
+    return () => {
+      window.clearInterval(timer);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
+    };
   }, [isAuthenticated, refreshEcosystem]);
 
   useEffect(() => {
@@ -326,110 +690,153 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [user]
   );
 
-  const login = useCallback(
-    (email: string, role?: StakeholderRole) => {
-      const targetRole =
-        role ??
-        (email.includes('freight') || email.includes('nordic') || email.includes('forwarder')
-          ? 'freight_forwarder'
-          : email.includes('customs') || email.includes('portclear')
-            ? 'customs'
-            : email.includes('liner') || email.includes('pacific') || email.includes('shippingline')
-              ? 'shipping_liner'
-              : email.includes('warehouse')
-                ? 'warehouse'
-                : email.includes('transporter')
-                  ? 'transporter'
-                  : 'exporter');
-      const profile = { ...DEMO_PROFILES[targetRole] };
-      if (email.trim()) {
-        profile.email = email.trim();
-        const override = resolveEmailPersonaOverride(email);
-        if (override) {
-          profile.id = override.userId;
-          profile.company = override.company;
-          profile.name = override.name;
-          profile.avatarInitials = override.avatarInitials;
-        }
-      }
-      setUser(profile);
-      setIsAuthenticated(true);
-      addToast({
-        title: `Signed in as ${profile.name}`,
-        description: `${profile.company} workspace ready.`,
-        variant: 'success',
-      });
-    },
-    [addToast]
-  );
+  const resetWorkspaceCollections = useCallback(() => {
+    setShipments([]);
+    setStakeholders([]);
+    setDocuments([]);
+    setChecklists([]);
+    setTasks([]);
+    setActivities([]);
+    setAiPlans({});
+    setAlerts([]);
+    setTransportAssignments([]);
+    setQuotations([]);
+    setClearances([]);
+    setBookings([]);
+    setContainers([]);
+    setVessels([]);
+    setBillOfLadings([]);
+    setEcosystemOverview(null);
+  }, []);
 
-  const register = useCallback(
-    (payload: {
-      name: string;
-      email: string;
-      company: string;
-      title: string;
-      phone: string;
-      location: string;
-      role: StakeholderRole;
-    }) => {
-      const initials = payload.name
+  const login = useCallback(
+    async (email: string, password: string): Promise<StakeholderRole> => {
+      const cleanEmail = email.trim().toLowerCase();
+      if (!cleanEmail || !password) {
+        throw new Error('Enter your registered email and password.');
+      }
+      const resp = await loginUserApi({ email: cleanEmail, password });
+      setSessionAuthToken(resp.token ?? null);
+      const mappedRole = fromBackendRole(resp.user.role);
+      const initials = resp.user.name
         .split(' ')
         .map((p) => p[0])
         .join('')
         .toUpperCase()
         .slice(0, 2);
-      const newId = `USR-${Date.now()}`;
-      setUser({
-        ...DEMO_PROFILES[payload.role],
-        id: newId,
+      const nextProfile: UserProfile = {
+        ...createBlankProfile(mappedRole),
+        id: resp.user.user_id,
+        name: resp.user.name,
+        email: resp.user.email,
+        role: mappedRole,
+        company: resp.user.company,
+        title: resp.user.title || 'Operations Lead',
+        phone: resp.user.phone || '',
+        location: [resp.user.location, resp.user.country].filter(Boolean).join(', '),
+        avatarInitials: initials || 'LC',
+      };
+      resetWorkspaceCollections();
+      setUser(nextProfile);
+      setIsAuthenticated(true);
+      addToast({
+        title: `Signed in as ${nextProfile.name}`,
+        description: `${nextProfile.company} workspace ready.`,
+        variant: 'success',
+      });
+      return mappedRole;
+    },
+    [addToast, resetWorkspaceCollections]
+  );
+
+  const register = useCallback(
+    async (payload: {
+      name: string;
+      email: string;
+      password: string;
+      company: string;
+      title: string;
+      phone: string;
+      location: string;
+      country?: string;
+      role: StakeholderRole;
+      services_offered?: string[];
+      supported_modes?: ShipmentTransportMode[];
+      trade_lanes?: string[];
+      supported_cargo_types?: string[];
+      available_vehicle_types?: string[];
+      max_vehicle_capacity_kg?: number;
+      is_available?: boolean;
+      availability_note?: string;
+    }): Promise<StakeholderRole> => {
+      const resp = await registerUserApi({
         name: payload.name,
         email: payload.email,
+        password: payload.password,
         company: payload.company,
-        title: payload.title || 'Operations Lead',
-        phone: payload.phone || '+91 44 2800 1000',
-        location: payload.location || 'Chennai, India',
         role: payload.role,
+        title: payload.title,
+        phone: payload.phone,
+        location: payload.location,
+        country: payload.country || 'India',
+        services_offered: payload.services_offered,
+        supported_modes: payload.supported_modes,
+        trade_lanes: payload.trade_lanes,
+        supported_cargo_types: payload.supported_cargo_types,
+        available_vehicle_types: payload.available_vehicle_types,
+        max_vehicle_capacity_kg: payload.max_vehicle_capacity_kg,
+        is_available: payload.is_available,
+        availability_note: payload.availability_note,
+      });
+      setSessionAuthToken(resp.token ?? null);
+      const mappedRole = fromBackendRole(resp.user.role);
+      const initials = resp.user.name
+        .split(' ')
+        .map((p) => p[0])
+        .join('')
+        .toUpperCase()
+        .slice(0, 2);
+      resetWorkspaceCollections();
+      setUser({
+        ...createBlankProfile(mappedRole),
+        id: resp.user.user_id,
+        name: resp.user.name,
+        email: resp.user.email,
+        company: resp.user.company,
+        title: resp.user.title || 'Operations Lead',
+        phone: resp.user.phone || '',
+        location: [resp.user.location, resp.user.country].filter(Boolean).join(', '),
+        role: mappedRole,
         avatarInitials: initials || 'LC',
       });
       setIsAuthenticated(true);
-      if (payload.role !== 'exporter') {
-        const mappedCat = toBackendRole(payload.role) as ProviderCategory;
-        void registerEcosystemProvider({
-          user_id: newId,
-          company_name: payload.company,
-          category: mappedCat,
-          location: payload.location || 'Chennai',
-          country: 'India',
-          contact_name: payload.name,
-          contact_email: payload.email,
-          contact_phone: payload.phone || '+91 44 2800 1000',
-        }).then(() => refreshEcosystem());
-      }
       addToast({
         title: 'Workspace account created',
-        description: `Registered ${payload.company} on LogiConnect.`,
+        description: `Registered ${resp.user.company} on LogiConnect.`,
         variant: 'success',
       });
+      return mappedRole;
     },
-    [addToast, refreshEcosystem]
+    [addToast, resetWorkspaceCollections]
   );
 
   const logout = useCallback(() => {
+    setSessionAuthToken(null);
     setIsAuthenticated(false);
+    resetWorkspaceCollections();
+    setUser(createBlankProfile('exporter'));
     addToast({
       title: 'Signed out',
       description: 'Your session has been closed.',
       variant: 'info',
     });
-  }, [addToast]);
+  }, [addToast, resetWorkspaceCollections]);
 
   const switchRole = useCallback(
-    (role: StakeholderRole) => {
-      setUser(DEMO_PROFILES[role]);
+    (_role: StakeholderRole) => {
       addToast({
-        title: `Switched workspace view`,
-        description: `Active persona: ${DEMO_PROFILES[role].name} (${DEMO_PROFILES[role].company})`,
+        title: 'Role switching disabled',
+        description: 'Sign in with a registered organization account for each stakeholder role.',
         variant: 'info',
       });
     },
@@ -437,14 +844,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateProfile = useCallback(
-    (updates: Partial<UserProfile>) => {
+    async (updates: Partial<UserProfile>) => {
       setUser((prev) => ({ ...prev, ...updates }));
+      try {
+        await updateProfileApi(user.id, user.role, {
+          name: updates.name,
+          company: updates.company,
+          title: updates.title,
+          phone: updates.phone,
+          location: updates.location,
+        });
+      } catch {
+        // local profile still updated cleanly if offline
+      }
       addToast({
         title: 'Profile preferences saved',
         variant: 'success',
       });
     },
-    [addToast]
+    [addToast, user.id, user.role]
   );
 
   const createShipment = useCallback(
@@ -522,6 +940,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       void createEcosystemShipmentApi(user.id, user.role, {
         shipment_id: newShipment.reference,
+        transport_mode: newShipment.transportMode === 'Air Freight' ? 'AIR_FREIGHT' : 'SEA_FREIGHT',
         shipment_name: newShipment.name,
         exporter_name: user.company,
         origin: newShipment.originLocation,
@@ -531,9 +950,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cargo_name: newShipment.cargoDescription || newShipment.name,
         cargo_type: newShipment.cargoCategory || 'General Cargo',
         hs_code: newShipment.hsCode || '0904.11',
+        packages_count: newShipment.packagesCount,
         gross_weight_kg: newShipment.weightKg || 1000,
+        chargeable_weight_kg: newShipment.chargeableWeightKg,
+        dimensions_cm: newShipment.dimensionsCm,
         container_type: newShipment.packagingType || '20ft Standard',
+        service_mode_detail: newShipment.serviceModeDetail,
+        container_quantity: newShipment.containerQuantity,
+        cargo_ready_date: newShipment.cargoReadyDate,
         required_service_date: newShipment.expectedDeparture || '2026-07-01',
+        preferred_vessel_date: newShipment.preferredVesselDate,
+        preferred_flight_date: newShipment.preferredFlightDate,
+        shipper_details: newShipment.shipperDetails,
+        consignee_details: newShipment.consigneeDetails,
+        is_dangerous_goods: newShipment.isDangerousGoods,
+        dg_un_number: newShipment.dgUnNumber,
+        special_handling: newShipment.specialRequirements?.join(', ') || newShipment.specialInstructions,
+        additional_instructions: newShipment.specialInstructions,
       })
         .then(() => refreshEcosystem())
         .catch(() => {});
@@ -548,7 +981,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       return newShipment;
     },
-    [user, pushActivity, addToast, backendStatus.connected]
+    [user, pushActivity, addToast, backendStatus.connected, refreshEcosystem]
+  );
+
+  const createEcosystemShipment = useCallback(
+    async (
+      data: Omit<Shipment, 'id' | 'status' | 'lastUpdated' | 'createdAt'>
+    ): Promise<EcosystemShipmentRecord> => {
+      const created = await createEcosystemShipmentApi(user.id, user.role, {
+        shipment_id: data.reference,
+        transport_mode: data.transportMode === 'Air Freight' ? 'AIR_FREIGHT' : 'SEA_FREIGHT',
+        shipment_name: data.name,
+        exporter_name: user.company,
+        origin: data.originLocation,
+        origin_port: data.originPort,
+        destination: data.destinationLocation,
+        destination_port: data.destinationPort,
+        cargo_name: data.cargoDescription || data.name,
+        cargo_type: data.cargoCategory || 'General Cargo',
+        hs_code: data.hsCode || '0904.11',
+        packages_count: data.packagesCount,
+        gross_weight_kg: data.weightKg || 1000,
+        chargeable_weight_kg: data.chargeableWeightKg,
+        dimensions_cm: data.dimensionsCm,
+        container_type: data.packagingType || '20ft Standard',
+        service_mode_detail: data.serviceModeDetail,
+        container_quantity: data.containerQuantity,
+        cargo_ready_date: data.cargoReadyDate,
+        required_service_date: data.expectedDeparture || '2026-07-01',
+        preferred_vessel_date: data.preferredVesselDate,
+        preferred_flight_date: data.preferredFlightDate,
+        shipper_details: data.shipperDetails,
+        consignee_details: data.consigneeDetails,
+        is_dangerous_goods: data.isDangerousGoods,
+        dg_un_number: data.dgUnNumber,
+        special_handling: data.specialRequirements?.join(', ') || data.specialInstructions,
+        additional_instructions: data.specialInstructions,
+      });
+      await refreshEcosystem();
+      addToast({
+        title: `Shipment ${created.shipment_id} created`,
+        description: 'Matched freight forwarder recommendations are ready.',
+        variant: 'success',
+      });
+      return created;
+    },
+    [user.id, user.role, user.company, refreshEcosystem, addToast]
   );
 
   const updateShipmentStatus = useCallback(
@@ -653,15 +1131,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const uploadDocument = useCallback(
-    (payload: {
+    async (payload: {
       shipmentId: string;
       name: string;
       type: DocumentItem['type'];
       fileName: string;
       fileSize: string;
+      file?: File;
     }) => {
-      const { date } = nowStamp();
       const shp = shipments.find((s) => s.id === payload.shipmentId);
+      if (payload.file) {
+        const targetShipmentId = shp?.reference || payload.shipmentId;
+        const typeMap: Partial<Record<DocumentItem['type'], import('../types').EcosystemDocumentType>> = {
+          'Commercial Invoice': 'commercial_invoice',
+          'Packing List': 'packing_list',
+          'Bill of Lading': 'bill_of_lading',
+          'Certificate of Origin': 'certificate_of_origin',
+          'Customs Declaration': 'shipping_bill',
+          'VGM Declaration': 'vgm_declaration',
+          'Transport Receipt': 'transport_assignment_doc',
+          'Proof of Delivery': 'proof_of_delivery',
+          'Shipping Instructions': 'shipping_instructions',
+          'Air Waybill (AWB)': 'awb',
+          'Master Air Waybill (MAWB)': 'mawb',
+          'House Air Waybill (HAWB)': 'hawb',
+          'Dangerous Goods Declaration': 'dangerous_goods_declaration',
+          'Security Screening Certificate': 'security_screening',
+          'Air Cargo Acceptance Receipt': 'cargo_acceptance_receipt',
+          'Flight Booking Confirmation': 'flight_booking_confirmation',
+          'Cargo Loading Confirmation': 'cargo_loading_confirmation',
+        };
+        const docType = typeMap[payload.type] ?? 'commercial_invoice';
+        await uploadEcosystemDocumentBinaryApi(
+          user.id,
+          user.role,
+          targetShipmentId,
+          payload.file,
+          docType,
+          payload.name
+        );
+        await refreshEcosystem();
+        addToast({
+          title: 'Binary document uploaded',
+          description: `${payload.fileName} (${payload.fileSize}) stored securely.`,
+          variant: 'success',
+        });
+        return;
+      }
+      const { date } = nowStamp();
       const newDoc: DocumentItem = {
         id: `doc-${Date.now().toString().slice(-4)}`,
         shipmentId: payload.shipmentId,
@@ -751,7 +1268,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       return newDoc;
     },
-    [shipments, user, pushActivity, addToast, backendStatus.connected]
+    [shipments, user, pushActivity, addToast, backendStatus.connected, refreshEcosystem]
   );
 
   const processDocument = useCallback(
@@ -824,147 +1341,127 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateDocumentStatus = useCallback(
-    (docId: string, status: DocumentStatus, notes?: string) => {
-      let target: DocumentItem | undefined;
-      setDocuments((prev) =>
-        prev.map((doc) => {
-          if (doc.id !== docId) return doc;
-          target = {
-            ...doc,
-            reviewStatus: status,
-            processingStatus: status === 'Processing' ? 'Queued' : status === 'Rejected' ? 'Flagged' : 'Completed',
-            validationStatus:
-              status === 'Approved' || status === 'Validated'
-                ? 'Passed'
-                : status === 'Rejected' || status === 'Needs Review'
-                  ? 'Issues Found'
-                  : doc.validationStatus,
-            reviewerNotes: notes ?? doc.reviewerNotes,
-          };
-          return target;
-        })
-      );
-      if (target) {
-        if (status === 'Approved' || status === 'Validated') {
-          setChecklists((prev) =>
-            prev.map((c) =>
-              c.documentId === docId ||
-              (c.shipmentId === target!.shipmentId && c.documentType === target!.type)
-                ? { ...c, status: 'Verified', documentId: docId }
-                : c
-            )
-          );
-        }
-        pushActivity(
-          target.shipmentId,
-          target.shipmentRef,
-          'document_processed',
-          `${target.type} marked ${status}`,
-          notes ? `${notes}` : `Review status updated to ${status} by ${user.name}.`
+    async (docId: string, status: DocumentStatus, notes?: string) => {
+      const targetDoc = documents.find((d) => d.id === docId);
+      const mappedBackendStatus: 'UNDER_REVIEW' | 'APPROVED' | 'REJECTED' =
+        status === 'Approved' || status === 'Validated'
+          ? 'APPROVED'
+          : status === 'Rejected'
+            ? 'REJECTED'
+            : 'UNDER_REVIEW';
+      try {
+        await reviewEcosystemDocumentApi(
+          user.id,
+          user.role,
+          docId,
+          mappedBackendStatus,
+          notes ?? ''
         );
+        await refreshEcosystem();
         addToast({
           title: `Document ${status}`,
-          description: target.name,
+          description: targetDoc?.name ?? docId,
           variant: status === 'Rejected' ? 'error' : 'success',
         });
+      } catch (err) {
+        addToast({
+          title: 'Document review update failed',
+          description: err instanceof Error ? err.message : 'Backend rejected review request',
+          variant: 'error',
+        });
+        throw err;
       }
     },
-    [user.name, pushActivity, addToast]
+    [documents, user.id, user.role, refreshEcosystem, addToast]
   );
 
   const createTask = useCallback(
-    (payload: Omit<LogisticsTask, 'id' | 'createdAt' | 'shipmentRef'>) => {
-      const { date } = nowStamp();
-      const shp = shipments.find((s) => s.id === payload.shipmentId);
-      const newTask: LogisticsTask = {
-        ...payload,
-        id: `tsk-${Date.now().toString().slice(-4)}`,
-        shipmentRef: shp?.reference ?? 'EXP-GEN',
-        createdAt: date,
-      };
-      setTasks((prev) => [newTask, ...prev]);
-      pushActivity(
-        payload.shipmentId,
-        newTask.shipmentRef,
-        'task_created',
-        `Task created: ${payload.title}`,
-        `Assigned to ${payload.assignedStakeholder} (Due ${payload.dueDate}).`
-      );
-      addToast({
-        title: 'Task created',
-        description: newTask.title,
-        variant: 'success',
-      });
-
-      if (backendStatus.connected && shp) {
-        ensureBackendShipmentSeeded(shp, user.id, user.role).then((ok) => {
-          if (!ok) return;
-          createBackendTask(
-            shp.reference,
-            payload.title,
-            payload.description,
-            payload.dueDate,
-            payload.priority,
-            user.id,
-            user.role
-          );
+    async (payload: Omit<LogisticsTask, 'id' | 'createdAt' | 'shipmentRef'>) => {
+      try {
+        const created = await createShipmentTaskApi(
+          user.id,
+          user.role,
+          payload.shipmentId,
+          {
+            title: payload.title,
+            description: payload.description,
+            assigned_role: payload.assignedRole,
+            assigned_to_name: payload.assignedStakeholder,
+            priority: payload.priority,
+            due_date: payload.dueDate,
+          }
+        );
+        await refreshEcosystem();
+        addToast({
+          title: 'Task created',
+          description: created.title,
+          variant: 'success',
         });
+      } catch (err) {
+        addToast({
+          title: 'Failed to create task',
+          description: err instanceof Error ? err.message : 'Unable to save task to backend',
+          variant: 'error',
+        });
+        throw err;
       }
     },
-    [shipments, user.id, user.role, pushActivity, addToast, backendStatus.connected]
+    [user.id, user.role, refreshEcosystem, addToast]
   );
 
   const updateTask = useCallback(
-    (taskId: string, updates: Partial<LogisticsTask>) => {
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== taskId) return t;
-          const shp = updates.shipmentId
-            ? shipments.find((s) => s.id === updates.shipmentId)
-            : undefined;
-          return {
-            ...t,
-            ...updates,
-            shipmentRef: shp?.reference ?? t.shipmentRef,
-          };
-        })
-      );
-      addToast({
-        title: 'Task updated',
-        variant: 'success',
-      });
+    async (taskId: string, updates: Partial<LogisticsTask>) => {
+      try {
+        await updateShipmentTaskApi(user.id, user.role, taskId, {
+          title: updates.title,
+          description: updates.description,
+          assigned_role: updates.assignedRole,
+          assigned_to_name: updates.assignedStakeholder,
+          priority: updates.priority,
+          due_date: updates.dueDate,
+          status:
+            updates.status === 'Under Review' ? 'In Progress' : updates.status,
+        });
+        await refreshEcosystem();
+        addToast({
+          title: 'Task updated',
+          variant: 'success',
+        });
+      } catch (err) {
+        addToast({
+          title: 'Failed to update task',
+          description: err instanceof Error ? err.message : 'Backend update rejected',
+          variant: 'error',
+        });
+        throw err;
+      }
     },
-    [shipments, addToast]
+    [user.id, user.role, refreshEcosystem, addToast]
   );
 
   const updateTaskStatus = useCallback(
-    (taskId: string, status: TaskStatus) => {
-      let target: LogisticsTask | undefined;
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id === taskId) {
-            target = { ...t, status };
-            return target;
-          }
-          return t;
-        })
-      );
-      if (target) {
-        pushActivity(
-          target.shipmentId,
-          target.shipmentRef,
-          'task_updated',
-          `Task moved to ${status}`,
-          `${target.title} marked as ${status}.`
-        );
+    async (taskId: string, status: TaskStatus) => {
+      const target = tasks.find((t) => t.id === taskId);
+      try {
+        await updateShipmentTaskApi(user.id, user.role, taskId, {
+          status: status === 'Under Review' ? 'In Progress' : status,
+        });
+        await refreshEcosystem();
         addToast({
           title: `Task ${status}`,
-          description: target.title,
+          description: target?.title ?? taskId,
           variant: status === 'Completed' ? 'success' : 'info',
         });
+      } catch (err) {
+        addToast({
+          title: 'Task status update failed',
+          description: err instanceof Error ? err.message : 'Backend update rejected',
+          variant: 'error',
+        });
+        throw err;
       }
     },
-    [pushActivity, addToast]
+    [tasks, user.id, user.role, refreshEcosystem, addToast]
   );
 
   const regeneratePlan = useCallback(
@@ -1041,19 +1538,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               waypoints: [shp.originLocation, shp.originPort, 'Regional Hub', shp.destinationPort, shp.destinationLocation],
             },
           ],
-          partners: [
-            {
-              id: `ptr-${shipmentId}-1`,
-              company: 'NordicBridge Freight Partners',
-              role: 'freight_forwarder',
-              headquarters: 'Hamburg, Germany',
-              corridorExperience: 'Cross-border freight & customs coordination',
-              onTimeRate: '96.1%',
-              activeCapacity: 'Confirmed allocation',
-              recommended: true,
-              rationale: 'Strong reliability score on this destination corridor.',
-            },
-          ],
+          partners: [],
           planningSummary: {
             headline: `Direct ${shp.transportMode} dispatch via ${shp.originPort} provides the strongest schedule reliability.`,
             recommendedStrategy: `Confirm carrier space ahead of ${shp.expectedDeparture} departure and finalize mandatory export documents 72h prior.`,
@@ -1346,94 +1831,129 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [pushActivity, addToast]
   );
 
+  const saveShipmentClearance = useCallback(
+    async (
+      shipmentId: string,
+      payload: {
+        declarationRef?: string;
+        hsCode?: string;
+        commercialValue?: string;
+        status: ClearanceStatus;
+        pendingRequirement?: string;
+        notes?: string;
+      }
+    ) => {
+      try {
+        await saveCustomsClearanceApi(user.id, user.role, shipmentId, {
+          declaration_ref: payload.declarationRef,
+          hs_code: payload.hsCode,
+          commercial_value: payload.commercialValue,
+          status: payload.status,
+          pending_requirement: payload.pendingRequirement,
+          notes: payload.notes,
+        });
+        await refreshEcosystem();
+        addToast({
+          title: `Clearance saved: ${payload.status}`,
+          description: shipmentId,
+          variant: payload.status === 'Clearance Rejected' ? 'warning' : 'success',
+        });
+      } catch (err) {
+        addToast({
+          title: 'Failed to save customs clearance',
+          description: err instanceof Error ? err.message : 'Backend rejected clearance update',
+          variant: 'error',
+        });
+        throw err;
+      }
+    },
+    [user.id, user.role, refreshEcosystem, addToast]
+  );
+
   const updateClearanceStatus = useCallback(
-    (
+    async (
       clearanceId: string,
       status: ClearanceStatus,
       notes?: string,
       pendingRequirement?: string
     ) => {
-      let targetRef = '';
-      let targetShpId = '';
-      setClearances((prev) =>
-        prev.map((c) => {
-          if (c.id !== clearanceId) return c;
-          targetRef = c.shipmentRef;
-          targetShpId = c.shipmentId;
-          return {
-            ...c,
-            status,
-            notes: notes ?? c.notes,
-            pendingRequirement:
-              pendingRequirement ?? (status === 'Clearance Approved' ? 'None' : c.pendingRequirement),
-            clearanceDate: status === 'Clearance Approved' ? nowStamp().date : c.clearanceDate,
-          };
-        })
+      const target = clearances.find(
+        (c) => c.id === clearanceId || c.shipmentId === clearanceId
       );
-      if (targetShpId) {
-        if (status === 'Clearance Approved') {
-          setShipments((prev) =>
-            prev.map((s) => (s.id === targetShpId ? { ...s, status: 'Cleared' } : s))
-          );
-        }
-        pushActivity(
-          targetShpId,
-          targetRef,
-          'clearance_updated',
-          `Customs status updated: ${status}`,
-          notes ?? `Clearance stage changed for ${targetRef}.`
-        );
+      if (!target) {
+        addToast({
+          title: 'Clearance record not found',
+          variant: 'error',
+        });
+        return;
       }
-      addToast({
-        title: `Clearance status: ${status}`,
-        description: targetRef,
-        variant: status === 'ClearanceRejected' as never || status === 'Clearance Rejected' ? 'warning' : 'success',
+      await saveShipmentClearance(target.shipmentId, {
+        declarationRef: target.declarationRef,
+        hsCode: target.hsCode,
+        commercialValue: target.commercialValue,
+        status,
+        pendingRequirement:
+          pendingRequirement ?? (status === 'Clearance Approved' ? 'None' : target.pendingRequirement),
+        notes: notes ?? target.notes,
       });
     },
-    [pushActivity, addToast]
+    [clearances, saveShipmentClearance, addToast]
   );
 
   const respondToBooking = useCallback(
-    (bookingId: string, status: BookingRequest['status'], remarks?: string) => {
-      let targetRef = '';
-      let targetShpId = '';
-      let bookingRef = '';
-      setBookings((prev) =>
-        prev.map((b) => {
-          if (b.id !== bookingId) return b;
-          targetRef = b.shipmentRef;
-          targetShpId = b.shipmentId;
-          bookingRef = b.bookingRef;
-          return { ...b, status, remarks: remarks ?? b.remarks };
-        })
-      );
-      if (targetShpId) {
-        if (status === 'Confirmed') {
-          setShipments((prev) =>
-            prev.map((s) =>
-              s.id === targetShpId ? { ...s, status: 'Booking Confirmed', bookingReference: bookingRef } : s
-            )
-          );
+    async (bookingId: string, status: BookingRequest['status'], remarks?: string) => {
+      const target = bookings.find((b) => b.id === bookingId);
+      if (!target) return;
+      try {
+        if (bookingId.startsWith('SRQ-')) {
+          const action =
+            status === 'Confirmed'
+              ? 'accept'
+              : status === 'Rejected'
+                ? 'reject'
+                : 'request_info';
+          await respondServiceRequestApi(user.id, user.role, bookingId, action, remarks ?? '');
         }
-        pushActivity(
-          targetShpId,
-          targetRef,
-          'booking_updated',
-          `Booking ${bookingRef} ${status.toLowerCase()}`,
-          remarks ?? `Shipping line marked booking request ${status}.`
-        );
+        if (status === 'Confirmed' || !bookingId.startsWith('SRQ-')) {
+          await saveCarrierBookingApi(user.id, user.role, target.shipmentId, {
+            mode: 'SEA_FREIGHT',
+            carrier_name: user.company || 'Shipping Line',
+            booking_reference: target.bookingRef,
+            origin_port: target.originPort,
+            destination_port: target.destinationPort,
+            scheduled_departure: target.preferredSailingDate || new Date().toISOString().slice(0, 10),
+            scheduled_arrival: '',
+            container_or_space_details: target.containerType,
+            booking_status:
+              status === 'Confirmed'
+                ? 'confirmed'
+                : status === 'Rejected'
+                  ? 'cancelled'
+                  : 'requested',
+            source: 'manual_entry',
+            notes: remarks ?? target.remarks ?? '',
+          });
+        }
+        await refreshEcosystem();
+        addToast({
+          title: `Booking ${status}`,
+          description: `${target.bookingRef} · ${target.shipmentRef}`,
+          variant: status === 'Rejected' ? 'warning' : 'success',
+        });
+      } catch (err) {
+        addToast({
+          title: 'Failed to update booking request',
+          description: err instanceof Error ? err.message : 'Backend rejected booking update',
+          variant: 'error',
+        });
+        throw err;
       }
-      addToast({
-        title: `Booking ${status}`,
-        description: `${bookingRef} · ${targetRef}`,
-        variant: status === 'Rejected' ? 'warning' : 'success',
-      });
     },
-    [pushActivity, addToast]
+    [bookings, user.id, user.role, user.company, refreshEcosystem, addToast]
   );
 
   const saveContainerAllocation = useCallback(
-    (payload: {
+    async (payload: {
       id?: string;
       shipmentId: string;
       bookingRef: string;
@@ -1445,123 +1965,113 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       gateInDeadline: string;
       remarks: string;
     }) => {
-      const shp = shipments.find((s) => s.id === payload.shipmentId);
-      const shpRef = shp?.reference ?? payload.shipmentId;
-      if (payload.id) {
-        setContainers((prev) =>
-          prev.map((c) =>
-            c.id === payload.id
-              ? { ...c, ...payload, shipmentRef: shpRef, allocationStatus: 'Allocated' }
-              : c
-          )
-        );
-      } else {
-        const newAlloc: ContainerAllocation = {
-          id: `cnt-${Date.now()}`,
-          shipmentId: payload.shipmentId,
-          shipmentRef: shpRef,
-          bookingRef: payload.bookingRef,
-          containerNumber: payload.containerNumber,
-          containerType: payload.containerType,
+      try {
+        await saveContainerAllocationApi(user.id, user.role, payload.shipmentId, {
+          booking_ref: payload.bookingRef,
+          container_number: payload.containerNumber,
+          container_type: payload.containerType,
           capacity: payload.capacity,
-          allocationStatus: 'Allocated',
-          gateInStatus: payload.gateInStatus,
-          allocationDate: payload.allocationDate,
-          gateInDeadline: payload.gateInDeadline,
+          allocation_status: 'Allocated',
+          gate_in_status: payload.gateInStatus,
+          allocation_date: payload.allocationDate,
+          gate_in_deadline: payload.gateInDeadline,
           remarks: payload.remarks,
-        };
-        setContainers((prev) => [newAlloc, ...prev]);
+        });
+        await refreshEcosystem();
+        addToast({
+          title: `Container ${payload.containerNumber} saved`,
+          description: `${payload.shipmentId} · ${payload.containerType}`,
+          variant: 'success',
+        });
+      } catch (err) {
+        addToast({
+          title: 'Container allocation failed',
+          description: err instanceof Error ? err.message : 'Backend rejected container save',
+          variant: 'error',
+        });
+        throw err;
       }
-      if (shp) {
-        setShipments((prev) =>
-          prev.map((s) =>
-            s.id === shp.id
-              ? { ...s, containerAllocation: `${payload.containerNumber} (${payload.containerType})` }
-              : s
-          )
-        );
-      }
-      pushActivity(
-        payload.shipmentId,
-        shpRef,
-        'container_allocated',
-        `Container ${payload.containerNumber} allocated`,
-        `${payload.containerType} assigned (${payload.gateInStatus}).`
-      );
-      addToast({
-        title: `Container ${payload.containerNumber} saved`,
-        description: `${shpRef} · ${payload.containerType}`,
-        variant: 'success',
-      });
     },
-    [shipments, pushActivity, addToast]
+    [user.id, user.role, refreshEcosystem, addToast]
   );
 
   const updateVesselStatus = useCallback(
-    (vesselId: string, status: SailingStatus) => {
-      let vesselName = '';
-      setVessels((prev) =>
-        prev.map((v) => {
-          if (v.id !== vesselId) return v;
-          vesselName = v.vesselName;
-          return {
-            ...v,
-            status,
-            atd: status === 'Departed' && v.atd === '—' ? nowStamp().date : v.atd,
-            ata: status === 'Arrived' && v.ata === '—' ? nowStamp().date : v.ata,
-          };
-        })
-      );
-      addToast({
-        title: `${vesselName} status updated`,
-        description: status,
-        variant: status === 'Delayed' ? 'warning' : 'success',
-      });
+    async (vesselId: string, status: SailingStatus) => {
+      const target = vessels.find((v) => v.id === vesselId);
+      const shipmentId = target?.shipmentRefs[0];
+      if (!target || !shipmentId) return;
+      const stageMap: Partial<Record<SailingStatus, ShipmentMilestoneStage>> = {
+        'Booking Confirmed': 'BOOKING_CONFIRMED',
+        Departed: 'VESSEL_DEPARTED',
+        'In Transit': 'VESSEL_DEPARTED',
+        Arrived: 'DESTINATION_ARRIVED',
+      };
+      const targetStage = stageMap[status];
+      try {
+        if (targetStage) {
+          await updateMilestoneApi(
+            user.id,
+            user.role,
+            shipmentId,
+            targetStage,
+            `Vessel ${target.vesselName} (${target.voyageNumber}) marked ${status}.`
+          );
+        }
+        await refreshEcosystem();
+        addToast({
+          title: `${target.vesselName} status updated`,
+          description: status,
+          variant: status === 'Delayed' ? 'warning' : 'success',
+        });
+      } catch (err) {
+        addToast({
+          title: 'Vessel update failed',
+          description: err instanceof Error ? err.message : 'Backend rejected vessel milestone',
+          variant: 'error',
+        });
+      }
     },
-    [addToast]
+    [vessels, user.id, user.role, refreshEcosystem, addToast]
   );
 
   const updateBillOfLadingStatus = useCallback(
-    (blId: string, status: BillOfLadingStatus) => {
+    async (blId: string, status: BillOfLadingStatus) => {
       const target = billOfLadings.find((b) => b.id === blId);
       if (!target) return;
-      if (status === 'Final B/L Issued') {
-        const booking = bookings.find((b) => b.shipmentId === target.shipmentId);
-        const container = containers.find((c) => c.shipmentId === target.shipmentId);
-        if (booking?.status !== 'Confirmed' || container?.allocationStatus !== 'Allocated') {
-          addToast({
-            title: 'Cannot issue Final B/L yet',
-            description: 'Booking confirmation and container allocation must be completed first.',
-            variant: 'error',
-          });
-          return;
+      try {
+        const mappedDocStatus =
+          status === 'Final B/L Issued' ? 'APPROVED' : 'UNDER_REVIEW';
+        await reviewEcosystemDocumentApi(
+          user.id,
+          user.role,
+          target.id,
+          mappedDocStatus,
+          `B/L status updated to ${status}`
+        );
+        if (status === 'Final B/L Issued') {
+          await updateMilestoneApi(
+            user.id,
+            user.role,
+            target.shipmentId,
+            'BILL_OF_LADING_ISSUED',
+            `Bill of Lading ${target.blNumber} finalized.`
+          );
         }
+        await refreshEcosystem();
+        addToast({
+          title: `Bill of Lading: ${status}`,
+          description: target.blNumber,
+          variant: 'success',
+        });
+      } catch (err) {
+        addToast({
+          title: 'Bill of Lading update failed',
+          description: err instanceof Error ? err.message : 'Backend rejected B/L update',
+          variant: 'error',
+        });
       }
-      setBillOfLadings((prev) =>
-        prev.map((b) =>
-          b.id === blId
-            ? {
-                ...b,
-                status,
-                issueDate: status === 'Final B/L Issued' ? nowStamp().date : b.issueDate,
-              }
-            : b
-        )
-      );
-      pushActivity(
-        target.shipmentId,
-        target.shipmentRef,
-        'bl_updated',
-        `Bill of Lading ${target.blNumber}: ${status}`,
-        `Vessel ${target.vesselName} (${target.voyageNumber}).`
-      );
-      addToast({
-        title: `Bill of Lading: ${status}`,
-        description: target.blNumber,
-        variant: 'success',
-      });
     },
-    [billOfLadings, bookings, containers, pushActivity, addToast]
+    [billOfLadings, user.id, user.role, refreshEcosystem, addToast]
   );
 
   return (
@@ -1576,6 +2086,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateProfile,
         shipments,
         createShipment,
+        createEcosystemShipment,
         updateShipmentStatus,
         stakeholders,
         inviteStakeholder,
@@ -1608,6 +2119,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateQuotation,
         clearances,
         updateClearanceStatus,
+        saveShipmentClearance,
         bookings,
         respondToBooking,
         containers,

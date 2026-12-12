@@ -1,31 +1,75 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Download, Eye, Play, X } from 'lucide-react';
+import { Download, Eye, FilePlus2, Play, X } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { DocumentUpload } from '../../components/documents/DocumentUpload';
 import { DocumentChecklist } from '../../components/documents/DocumentChecklist';
 import { DocumentPreview } from '../../components/documents/DocumentPreview';
+import { DocumentGeneratorModal } from '../../components/documents/DocumentGeneratorModal';
 import { SearchInput } from '../../components/common/SearchInput';
 import { FilterDropdown } from '../../components/common/FilterDropdown';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { EmptyState } from '../../components/common/EmptyState';
-import { DocumentItem } from '../../types';
+import { DocumentItem, DocumentTemplateSummary, EcosystemDocumentType } from '../../types';
+import {
+  fetchDocumentDownloadBlobApi,
+  fetchDocumentTemplatesApi,
+  uploadEcosystemDocumentBinaryApi,
+} from '../../services/ecosystemApi';
 import { downloadTextFile } from '../../utils/formatters';
+
+const UI_TO_ECOSYSTEM_DOC_TYPE: Partial<Record<DocumentItem['type'], EcosystemDocumentType>> = {
+  'Commercial Invoice': 'commercial_invoice',
+  'Packing List': 'packing_list',
+  'Bill of Lading': 'bill_of_lading',
+  'Certificate of Origin': 'certificate_of_origin',
+  'Customs Declaration': 'shipping_bill',
+  'VGM Declaration': 'vgm_declaration',
+  'Transport Receipt': 'transport_assignment_doc',
+  'Proof of Delivery': 'proof_of_delivery',
+  'Shipping Instructions': 'shipping_instructions',
+  'Air Waybill (AWB)': 'awb',
+  'Master Air Waybill (MAWB)': 'mawb',
+  'House Air Waybill (HAWB)': 'hawb',
+  'Dangerous Goods Declaration': 'dangerous_goods_declaration',
+  'Security Screening Certificate': 'security_screening',
+  'Air Cargo Acceptance Receipt': 'cargo_acceptance_receipt',
+  'Flight Booking Confirmation': 'flight_booking_confirmation',
+  'Cargo Loading Confirmation': 'cargo_loading_confirmation',
+};
 
 export const DocumentCentrePage: React.FC = () => {
   const {
+    user,
     shipments,
     documents,
     checklists,
-    uploadDocument,
     processDocument,
+    refreshEcosystem,
+    addToast,
   } = useApp();
 
   const [search, setSearch] = useState('');
   const [shipmentFilter, setShipmentFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [previewDoc, setPreviewDoc] = useState<DocumentItem | null>(null);
+  const [generatorOpen, setGeneratorOpen] = useState(false);
+  const [permittedTemplates, setPermittedTemplates] = useState<DocumentTemplateSummary[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    fetchDocumentTemplatesApi(user.id, user.role)
+      .then((list) => {
+        if (active) setPermittedTemplates(list);
+      })
+      .catch(() => {
+        if (active) setPermittedTemplates([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user.id, user.role]);
 
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -47,17 +91,67 @@ export const DocumentCentrePage: React.FC = () => {
     return checklists.filter((c) => c.shipmentId === shipmentFilter);
   }, [checklists, shipmentFilter]);
 
-  const handleDownload = (doc: DocumentItem) => {
-    const text = [
-      `Document: ${doc.name}`,
-      `Type: ${doc.type}`,
-      `Shipment: ${doc.shipmentRef}`,
-      `Status: ${doc.reviewStatus}`,
-      `Uploaded by: ${doc.uploadedBy} (${doc.uploadDate})`,
-      '',
-      ...doc.extractedFields.map((f) => `${f.label}: ${f.value || '[MISSING]'}`),
-    ].join('\n');
-    downloadTextFile(`${doc.shipmentRef}_${doc.fileName}.txt`, text);
+  const handleRealUpload = async (payload: {
+    shipmentId: string;
+    name: string;
+    type: DocumentItem['type'];
+    fileName: string;
+    fileSize: string;
+    file?: File;
+  }) => {
+    if (!payload.file) {
+      throw new Error('Select a file to upload.');
+    }
+    const shp = shipments.find((s) => s.id === payload.shipmentId);
+    const targetShipmentId = shp?.reference || payload.shipmentId;
+    const docType = UI_TO_ECOSYSTEM_DOC_TYPE[payload.type] ?? 'commercial_invoice';
+    await uploadEcosystemDocumentBinaryApi(
+      user.id,
+      user.role,
+      targetShipmentId,
+      payload.file,
+      docType,
+      payload.name
+    );
+    await refreshEcosystem();
+    addToast({
+      title: 'Binary document uploaded & saved',
+      description: `${payload.fileName} (${payload.fileSize}) stored securely.`,
+      variant: 'success',
+    });
+  };
+
+  const handleDownload = async (doc: DocumentItem) => {
+    try {
+      const { blob, filename } = await fetchDocumentDownloadBlobApi(
+        user.id,
+        user.role,
+        doc.id,
+        false
+      );
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename || doc.fileName;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      addToast({
+        title: 'Binary file not available for legacy record',
+        description: err instanceof Error ? err.message : 'Downloading metadata sheet instead.',
+        variant: 'info',
+      });
+      const text = [
+        `Document: ${doc.name}`,
+        `Type: ${doc.type}`,
+        `Shipment: ${doc.shipmentRef}`,
+        `Status: ${doc.reviewStatus}`,
+        `Uploaded by: ${doc.uploadedBy} (${doc.uploadDate})`,
+        '',
+        ...doc.extractedFields.map((f) => `${f.label}: ${f.value || '[MISSING]'}`),
+      ].join('\n');
+      downloadTextFile(`${doc.shipmentRef}_${doc.fileName}.txt`, text);
+    }
   };
 
   return (
@@ -66,9 +160,21 @@ export const DocumentCentrePage: React.FC = () => {
         eyebrow="Trade Documentation & Verification"
         title="Document Centre"
         description="Upload shipping instruments, verify mandatory checklists, run field extraction, and inspect review status."
+        actions={
+          permittedTemplates.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setGeneratorOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-sm bg-[#D94E28] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#BC3E22]"
+            >
+              <FilePlus2 className="h-3.5 w-3.5" />
+              Generate from Template
+            </button>
+          ) : undefined
+        }
       />
 
-      <DocumentUpload shipments={shipments} onUpload={uploadDocument} />
+      <DocumentUpload shipments={shipments} onUpload={handleRealUpload} />
 
       <div className="grid grid-cols-1 gap-8 xl:grid-cols-12">
         {/* Left: Checklist */}
@@ -130,8 +236,12 @@ export const DocumentCentrePage: React.FC = () => {
 
           {filteredDocs.length === 0 ? (
             <EmptyState
-              title="No documents match"
-              description="Adjust your filters or upload a new shipping document above."
+              title={documents.length === 0 ? 'No documents uploaded yet.' : 'No documents match'}
+              description={
+                documents.length === 0
+                  ? 'Documents related to your shipments will appear here.'
+                  : 'Adjust your filters or upload a new shipping document above.'
+              }
             />
           ) : (
             <div className="overflow-x-auto border border-[#DDD8D0] bg-white">
@@ -255,6 +365,11 @@ export const DocumentCentrePage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <DocumentGeneratorModal
+        open={generatorOpen}
+        onClose={() => setGeneratorOpen(false)}
+      />
     </div>
   );
 };

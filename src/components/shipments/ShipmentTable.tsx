@@ -1,8 +1,10 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowUpDown, ArrowRight } from 'lucide-react';
+import { ArrowUpDown, ArrowRight, Truck } from 'lucide-react';
+import { useApp } from '../../context/AppContext';
 import { Shipment, ShipmentStakeholder } from '../../types';
 import { StatusBadge } from '../common/StatusBadge';
+import { EmptyState } from '../common/EmptyState';
 import { ROLE_LABELS } from '../../utils/formatters';
 
 interface ShipmentTableProps {
@@ -21,6 +23,7 @@ export const ShipmentTable: React.FC<ShipmentTableProps> = ({
   onSort,
   compact = false,
 }) => {
+  const { ecosystemOverview } = useApp();
   const renderSortButton = (
     label: string,
     key: 'reference' | 'name' | 'status' | 'lastUpdated'
@@ -40,6 +43,15 @@ export const ShipmentTable: React.FC<ShipmentTableProps> = ({
     );
   };
 
+  if (shipments.length === 0) {
+    return (
+      <EmptyState
+        title="No shipments yet"
+        description="Create or receive your first shipment assignment to start managing export logistics."
+      />
+    );
+  }
+
   return (
     <div className="overflow-x-auto border border-[#DDD8D0] bg-white">
       <table className="w-full min-w-[780px] border-collapse text-left text-sm">
@@ -58,6 +70,12 @@ export const ShipmentTable: React.FC<ShipmentTableProps> = ({
         <tbody className="divide-y divide-[#DDD8D0]">
           {shipments.map((shp) => {
             const members = stakeholders.filter((s) => s.shipmentId === shp.id);
+            const ecoShip = (ecosystemOverview?.shipments ?? []).find(
+              (es) => es.shipment_id === shp.reference || es.shipment_id === shp.id
+            );
+            const visibleVehicle = (ecosystemOverview?.vehicles ?? []).find(
+              (v) => v.shipment_id === (ecoShip?.shipment_id ?? shp.reference)
+            );
             return (
               <tr
                 key={shp.id}
@@ -123,7 +141,21 @@ export const ShipmentTable: React.FC<ShipmentTableProps> = ({
                   </td>
                 )}
                 <td className="px-4 py-3.5 whitespace-nowrap">
-                  <StatusBadge status={shp.status} />
+                  <div className="space-y-1">
+                    <StatusBadge status={shp.status} />
+                    {visibleVehicle && (
+                      <div>
+                        <Link
+                          to={`/tracking/vehicle/${encodeURIComponent(visibleVehicle.vehicle_number)}`}
+                          className="inline-flex items-center gap-1 rounded-sm border border-[#F2CFC4] bg-[#F9EAE3] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#9A3316] hover:bg-[#D94E28] hover:text-white transition-colors"
+                          title="Open vehicle tracking details"
+                        >
+                          <Truck className="h-2.5 w-2.5" />
+                          {visibleVehicle.vehicle_number}
+                        </Link>
+                      </div>
+                    )}
+                  </div>
                 </td>
                 <td className="px-4 py-3.5 text-xs text-[#77736D] tabular-nums whitespace-nowrap">
                   {shp.lastUpdated}

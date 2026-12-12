@@ -3,6 +3,7 @@ import { Anchor, Ship } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { EmptyState } from '../../components/common/EmptyState';
 import { LogiMap } from '../../components/maps/LogiMap';
 import { buildVesselTrackingMapData } from '../../data/mapLocations';
 import { BillOfLadingRecord, SailingStatus } from '../../types';
@@ -45,6 +46,12 @@ export const VesselManagementPage: React.FC = () => {
           </h2>
         </div>
 
+        {vessels.length === 0 ? (
+          <EmptyState
+            title="No active vessel schedules yet."
+            description="Confirmed sea freight carrier bookings will appear here."
+          />
+        ) : (
         <div className="overflow-x-auto border border-[#DDD8D0] bg-white">
           <table className="w-full min-w-[820px] border-collapse text-left text-sm">
             <thead>
@@ -99,8 +106,9 @@ export const VesselManagementPage: React.FC = () => {
             </tbody>
           </table>
         </div>
+        )}
 
-        {/* Vessel Tracking Map (Simulated Demo Telemetry) */}
+        {/* Vessel Tracking Map (Manual Entry — Live AIS Not Connected) */}
         {trackedVessel &&
           (() => {
             const vslMap = buildVesselTrackingMapData(trackedVessel, trackedContainer);
@@ -126,7 +134,7 @@ export const VesselManagementPage: React.FC = () => {
                 <LogiMap
                   title={`Vessel Tracking Map — ${trackedVessel.vesselName} (${trackedVessel.voyageNumber})`}
                   subtitle={`${trackedVessel.originPort} → ${trackedVessel.destinationPort} · Status: ${trackedVessel.status}`}
-                  badgeText="Simulated Vessel Tracking (Demo)"
+                  badgeText="Manual Carrier Entry (Live AIS Not Connected)"
                   markers={vslMap.markers}
                   paths={vslMap.paths}
                   heightClass="h-[300px]"

@@ -226,20 +226,20 @@ export const DEFAULT_LIVE_STAGES_STATE: Record<
   string,
   { status: ComputedStageState; durationHours?: number; overdueHours?: number }
 > = {
-  'STG-1': { status: 'COMPLETED', durationHours: 5.5 },
-  'STG-2': { status: 'COMPLETED', durationHours: 14.0 },
-  'STG-3': { status: 'COMPLETED', durationHours: 11.5 },
-  'STG-4': { status: 'ACTIVE', durationHours: 22.0, overdueHours: 0 },
-  'STG-5': { status: 'LOCKED', durationHours: 20.0, overdueHours: 4.5 },
-  'STG-6': { status: 'LOCKED', durationHours: 18.0 },
+  'STG-1': { status: 'LOCKED', durationHours: 6 },
+  'STG-2': { status: 'LOCKED', durationHours: 14 },
+  'STG-3': { status: 'LOCKED', durationHours: 12 },
+  'STG-4': { status: 'LOCKED', durationHours: 22 },
+  'STG-5': { status: 'LOCKED', durationHours: 20 },
+  'STG-6': { status: 'LOCKED', durationHours: 18 },
 };
 
 export const DEFAULT_LIVE_DOCUMENT_STATUSES: Record<string, DocApprovalState> = {
-  'Booking Confirmation': 'APPROVED',
-  'Commercial Invoice': 'APPROVED',
-  'Packing List': 'APPROVED',
-  'Transport Receipt': 'UPLOADED',
-  'Certificate of Origin': 'REJECTED',
+  'Booking Confirmation': 'MISSING',
+  'Commercial Invoice': 'MISSING',
+  'Packing List': 'MISSING',
+  'Transport Receipt': 'MISSING',
+  'Certificate of Origin': 'MISSING',
   'Customs Declaration': 'MISSING',
   'Bill of Lading': 'MISSING',
   'VGM Declaration': 'MISSING',
@@ -255,8 +255,8 @@ export function evaluateWorkflowDagLocal(
     { status?: ComputedStageState; durationHours?: number; overdueHours?: number; completedAt?: string }
   > = DEFAULT_LIVE_STAGES_STATE,
   documentStatuses: Record<string, DocApprovalState> = DEFAULT_LIVE_DOCUMENT_STATUSES,
-  hoursToCutoff = 30,
-  shipmentId = 'EXP-2026-0418'
+  hoursToCutoff = 36,
+  shipmentId = ''
 ): WorkflowAnalysisResult {
   const stageMap: Record<
     string,
@@ -463,7 +463,7 @@ export function evaluateWorkflowDagLocal(
 }
 
 // ---------------------------------------------------------------------------
-// Local Deterministic 10-Year Historical Seed & Fallback Stats Engine
+// Clean Empty Local Fallback (No synthetic historical shipments)
 // ---------------------------------------------------------------------------
 
 const ROLES: StakeholderAnalyticsRole[] = [
@@ -473,187 +473,8 @@ const ROLES: StakeholderAnalyticsRole[] = [
   'Transporter',
 ];
 
-const CORRIDORS_LOCAL = [
-  ['INMAA → DEHAM', 'Chennai Port (INMAA)', 'Hamburg (DEHAM)', 'Malabar Black Pepper & Turmeric'],
-  ['INTUT → DEHAM', 'Tuticorin (INTUT)', 'Hamburg (DEHAM)', 'Organic Cotton Apparel & Textiles'],
-  ['INCOK → DEBRV', 'Cochin Port (INCOK)', 'Bremerhaven (DEBRV)', 'Arabica Coffee Beans & Spices'],
-  ['INNSA → DEHAM', 'Nhava Sheva (INNSA)', 'Hamburg (DEHAM)', 'Precision CNC Auto Components'],
-] as const;
-
-const DOC_TEMPLATES_LOCAL: Array<[string, StakeholderAnalyticsRole]> = [
-  ['Commercial Invoice', 'Exporter'],
-  ['Packing List', 'Exporter'],
-  ['Booking Confirmation', 'Freight Forwarder'],
-  ['Transport Receipt', 'Transporter'],
-  ['Certificate of Origin', 'Exporter'],
-  ['Customs Declaration', 'Customs Broker'],
-  ['VGM Declaration', 'Freight Forwarder'],
-  ['Bill of Lading', 'Freight Forwarder'],
-];
-
-function createSeededRng(seed: number) {
-  let state = seed >>> 0;
-  return () => {
-    state = (1664525 * state + 1013904223) >>> 0;
-    return state / 0xffffffff;
-  };
-}
-
-let cachedLocalHistory: HistoricalShipmentRecord[] | null = null;
-
 function getLocalHistoricalShipments(): HistoricalShipmentRecord[] {
-  if (cachedLocalHistory) return cachedLocalHistory;
-  const rng = createSeededRng(20260418);
-  const now = new Date('2026-12-11T16:30:00.000Z');
-  const out: HistoricalShipmentRecord[] = [];
-  let counter = 100;
-
-  const pushRecord = (dt: Date, dense = false) => {
-    counter += 1;
-    const yr = dt.getUTCFullYear();
-    const [route, originPort, destPort, cargo] =
-      CORRIDORS_LOCAL[Math.floor(rng() * CORRIDORS_LOCAL.length)];
-    const shpId = `EXP-${yr}-${String(counter).padStart(4, '0')}`;
-    const eff = Math.max(0.82, 1.12 - (yr - 2017) * 0.03);
-    const spike = rng() < (dense ? 0.09 : 0.11);
-    const roleWeights = [0.2, 0.44, 0.8, 1.0];
-    const rw = rng();
-    const bottleneckRole = ROLES[roleWeights.findIndex((w) => rw <= w)] ?? 'Customs Broker';
-
-    const roleDelays: Record<StakeholderAnalyticsRole, number> = {
-      Exporter: 0,
-      'Freight Forwarder': 0,
-      'Customs Broker': 0,
-      Transporter: 0,
-    };
-
-    const stageTimestamps: HistoricalStageTimestamp[] = [];
-    let cursorMs = dt.getTime() - 96 * eff * 3600_000;
-    let totalDur = 0;
-
-    for (const st of EXPORT_DAG_STAGES) {
-      const base = st.slaHours * eff;
-      let extra = 0;
-      if (st.role === bottleneckRole && (spike || rng() < 0.45)) {
-        extra = Number((8 + rng() * (spike ? 34 : 12)).toFixed(1));
-      } else if (rng() < 0.22) {
-        extra = Number((1.5 + rng() * 5).toFixed(1));
-      }
-      const actual = Number(Math.max(2.5, base * (0.78 + rng() * 0.3) + extra).toFixed(1));
-      roleDelays[st.role] = Number((roleDelays[st.role] + extra).toFixed(1));
-      totalDur += actual;
-      const startIso = new Date(cursorMs).toISOString();
-      cursorMs += actual * 3600_000;
-      const endIso = new Date(cursorMs).toISOString();
-
-      stageTimestamps.push({
-        stageId: st.stageId,
-        stepNumber: st.stepNumber,
-        title: st.title,
-        role: st.role,
-        slaHours: st.slaHours,
-        actualHours: actual,
-        overdueHours: extra,
-        status: 'COMPLETED',
-        startedAt: startIso,
-        completedAt: endIso,
-      });
-    }
-
-    totalDur = Number(totalDur.toFixed(1));
-    let totalRevisions = 0;
-    const documents: HistoricalDocAudit[] = DOC_TEMPLATES_LOCAL.map(([docName, owner]) => {
-      const revised = rng() < (spike ? 0.28 : 0.14);
-      const ver = spike && revised && rng() < 0.3 ? 3 : revised ? 2 : 1;
-      totalRevisions += ver - 1;
-      return {
-        name: docName,
-        ownerRole: owner,
-        status: 'APPROVED',
-        versionCount: ver,
-        auditTrail:
-          ver > 1
-            ? [
-                `v1 uploaded by ${owner}`,
-                'v1 rejected — HS/weight verification tolerance',
-                `v${ver} re-submitted & APPROVED`,
-              ]
-            : [`v1 uploaded by ${owner}`, 'v1 APPROVED'],
-      };
-    });
-
-    const worstStage = [...stageTimestamps].sort((a, b) => b.overdueHours - a.overdueHours)[0];
-    const resolvedBlockers: WorkflowBlocker[] =
-      spike || Math.max(...Object.values(roleDelays)) >= 8
-        ? [
-            {
-              blockedTask: `Stage ${worstStage.stepNumber}: ${worstStage.title}`,
-              blockerReason: `${worstStage.role} exceeded SLA by ${worstStage.overdueHours.toFixed(1)}h`,
-              responsibleRole: worstStage.role,
-              unlockCondition: 'Document revision approved & milestone handoff verified',
-              resolvedAt: worstStage.completedAt,
-            },
-          ]
-        : [];
-
-    const onTime = totalDur <= 100;
-    out.push({
-      shipmentId: shpId,
-      name: `${cargo} (${originPort.split(' ')[0]} → ${destPort.split(' ')[0]})`,
-      route,
-      originPort,
-      destinationPort: destPort,
-      cargo,
-      completionDate: dt.toISOString(),
-      totalDurationHours: totalDur,
-      targetSlaHours: 92,
-      onTime,
-      primaryBottleneckRole: bottleneckRole,
-      delayHoursByRole: roleDelays,
-      totalOverdueHours: Number(
-        Object.values(roleDelays)
-          .reduce((a, b) => a + b, 0)
-          .toFixed(1)
-      ),
-      docRevisions: totalRevisions,
-      documentCount: documents.length,
-      documents,
-      stageTimestamps,
-      resolvedBlockers,
-      status: spike ? 'Completed (Anomaly)' : !onTime ? 'Completed (Delayed)' : 'Completed',
-    });
-  };
-
-  for (let yr = 2017; yr <= 2026; yr += 1) {
-    const maxM = yr === 2026 ? 11 : 12;
-    for (let m = 1; m <= maxM; m += 1) {
-      const cnt = 3 + Math.floor(rng() * 2);
-      for (let i = 0; i < cnt; i += 1) {
-        const day = 1 + Math.floor(rng() * 27);
-        const hr = 6 + Math.floor(rng() * 15);
-        pushRecord(new Date(Date.UTC(yr, m - 1, day, hr, Math.floor(rng() * 59))));
-      }
-    }
-  }
-
-  for (let d = 1; d <= 30; d += 1) {
-    const cnt = 1 + Math.floor(rng() * 2);
-    for (let i = 0; i < cnt; i += 1) {
-      const dt = new Date(now.getTime() - d * 86400_000);
-      dt.setUTCHours(8 + Math.floor(rng() * 12), Math.floor(rng() * 59), 0, 0);
-      pushRecord(dt, true);
-    }
-  }
-
-  for (const hr of [2, 5, 8, 10, 12, 14, 15]) {
-    const dt = new Date(now.getTime());
-    dt.setUTCHours(hr, 15 + Math.floor(rng() * 35), 0, 0);
-    pushRecord(dt, true);
-  }
-
-  out.sort((a, b) => b.completionDate.localeCompare(a.completionDate));
-  cachedLocalHistory = out;
-  return out;
+  return [];
 }
 
 function percentile(sorted: number[], pct: number): number {
@@ -686,7 +507,7 @@ function getBucketInfo(dt: Date, gran: HistoryAnalyticsResponse['granularity']):
 export function computeHistoryAnalyticsLocal(
   req: HistoryAnalyticsRequest
 ): HistoryAnalyticsResponse {
-  const now = new Date('2026-12-11T23:59:59.000Z');
+  const now = new Date();
   let startDt: Date;
   let endDt: Date;
 
@@ -850,24 +671,24 @@ export function computeHistoryAnalyticsLocal(
       avgDocRevisions: totalCount > 0 ? Number((totalRework / totalCount).toFixed(2)) : 0,
       docReworkRate: totalDocs > 0 ? Number((totalRework / totalDocs).toFixed(3)) : 0,
       bottleneckAttributionIndex: {
-        Exporter: delaySum > 0 ? Number(((overallRoleDelay.Exporter / delaySum) * 100).toFixed(1)) : 25,
+        Exporter: delaySum > 0 ? Number(((overallRoleDelay.Exporter / delaySum) * 100).toFixed(1)) : 0,
         'Freight Forwarder':
           delaySum > 0
             ? Number(((overallRoleDelay['Freight Forwarder'] / delaySum) * 100).toFixed(1))
-            : 25,
+            : 0,
         'Customs Broker':
           delaySum > 0
             ? Number(((overallRoleDelay['Customs Broker'] / delaySum) * 100).toFixed(1))
-            : 25,
+            : 0,
         Transporter:
-          delaySum > 0 ? Number(((overallRoleDelay.Transporter / delaySum) * 100).toFixed(1)) : 25,
+          delaySum > 0 ? Number(((overallRoleDelay.Transporter / delaySum) * 100).toFixed(1)) : 0,
       },
     },
     timeSeries,
     documentFunnel: [
       { status: 'Approved (v1 Clean)', count: Math.max(totalDocs - totalRework, 0) },
       { status: 'Revised (v2/v3 -> Approved)', count: totalRework },
-      { status: 'In Review / Uploaded', count: Math.max(1, Math.floor(totalCount * 0.08)) },
+      { status: 'In Review / Uploaded', count: totalCount === 0 ? 0 : Math.floor(totalCount * 0.08) },
       {
         status: 'Missing / Rejected Alerts',
         count: cohort.reduce((a, s) => a + s.resolvedBlockers.length, 0),

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { Plus, RefreshCw, UserPlus } from 'lucide-react';
+import { Plus, RefreshCw, Truck, UserPlus } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ShipmentHeader } from '../../components/shipments/ShipmentHeader';
 import { StatusBadge } from '../../components/common/StatusBadge';
@@ -68,6 +68,7 @@ export const ShipmentWorkspacePage: React.FC = () => {
     backendStatus,
     coordinationPhase,
     syncShipmentWithAgents,
+    ecosystemOverview,
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
@@ -76,7 +77,11 @@ export const ShipmentWorkspacePage: React.FC = () => {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [selectedRouteId, setSelectedRouteId] = useState<string | undefined>(undefined);
 
-  const shipment = shipments.find((s) => s.id === id) ?? shipments[0];
+  const shipment =
+    shipments.find((s) => s.id === id || s.reference === id) ?? shipments[0];
+  const visibleVehicle = (ecosystemOverview?.vehicles ?? []).find(
+    (v) => v.shipment_id === shipment?.reference
+  );
 
   if (!shipment) {
     return (
@@ -122,6 +127,25 @@ export const ShipmentWorkspacePage: React.FC = () => {
         statusOptions={getAllowedShipmentStatuses(user.role)}
         canOpenPlanning={canModifyPlan}
       />
+
+      {visibleVehicle && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-[#F2CFC4] bg-[#F9EAE3] px-4 py-2.5 text-xs text-[#9A3316]">
+          <div className="flex items-center gap-2">
+            <Truck className="h-4 w-4 shrink-0" />
+            <span>
+              Vehicle Assigned:{' '}
+              <strong className="font-mono">{visibleVehicle.vehicle_number}</strong> ({visibleVehicle.vehicle_type}) ·{' '}
+              {visibleVehicle.current_status.replace(/_/g, ' ').toUpperCase()} · {visibleVehicle.last_known_location}
+            </span>
+          </div>
+          <Link
+            to={`/tracking/vehicle/${encodeURIComponent(visibleVehicle.vehicle_number)}`}
+            className="font-semibold text-[#D94E28] hover:underline"
+          >
+            Track Vehicle {visibleVehicle.vehicle_number} →
+          </Link>
+        </div>
+      )}
 
       {/* Workspace Tabs + Multi-Agent Sync */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DDD8D0] bg-[#FAF8F5]">

@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Mail, MapPin, Phone, UserPlus } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { StatusBadge } from '../../components/common/StatusBadge';
-import { StakeholderRole } from '../../types';
+import { EmptyState } from '../../components/common/EmptyState';
+import { fetchEcosystemProviders } from '../../services/ecosystemApi';
+import { ProviderAccount, StakeholderRole } from '../../types';
 import { ROLE_LABELS } from '../../utils/formatters';
 
 interface PartnerRecord {
@@ -18,86 +21,70 @@ interface PartnerRecord {
   partnershipStatus: 'Accepted' | 'Pending';
 }
 
-const PARTNER_DIRECTORY: PartnerRecord[] = [
-  {
-    id: 'prt-trn-1',
-    company: 'South India Cargo Movers Pvt. Ltd.',
-    role: 'transporter',
-    serviceCategory: 'Port Drayage & Heavy Haulage',
-    contactPerson: 'Arjun Krishnan',
-    email: 'arjun@southindiacargo.in',
-    phone: '+91 44 2524 8910',
-    location: 'Chennai, India',
-    partnershipStatus: 'Accepted',
-  },
-  {
-    id: 'prt-trn-2',
-    company: 'Deccan ColdChain Fleet',
-    role: 'transporter',
-    serviceCategory: 'Reefer Road Transport (2°C–8°C)',
-    contactPerson: 'Karthik Reddy',
-    email: 'dispatch@deccancoldchain.in',
-    phone: '+91 40 2784 3100',
-    location: 'Hyderabad, India',
-    partnershipStatus: 'Accepted',
-  },
-  {
-    id: 'prt-sl-1',
-    company: 'Pacific Crest Container Lines',
-    role: 'shipping_liner',
-    serviceCategory: 'Asia–Europe Direct FCL Service',
-    contactPerson: 'Mei-Ling Tan',
-    email: 'ml.tan@pacificcrest-lines.sg',
-    phone: '+65 6532 8814',
-    location: 'Singapore',
-    partnershipStatus: 'Accepted',
-  },
-  {
-    id: 'prt-sl-2',
-    company: 'Oceanic Shipping Lines',
-    role: 'shipping_liner',
-    serviceCategory: 'Mediterranean & North Sea Loop',
-    contactPerson: 'Lukas Meyer',
-    email: 'bookings@oceanic-lines.de',
-    phone: '+49 40 3190 440',
-    location: 'Hamburg, Germany',
-    partnershipStatus: 'Accepted',
-  },
-  {
-    id: 'prt-cus-1',
-    company: 'PortClear Customs & Compliance B.V.',
-    role: 'customs',
-    serviceCategory: 'EU Import Clearance & Phytosanitary',
-    contactPerson: 'Willem Van Der Berg',
-    email: 'w.vanderberg@portclear-customs.nl',
-    phone: '+31 10 492 7731',
-    location: 'Rotterdam, Netherlands',
-    partnershipStatus: 'Accepted',
-  },
-  {
-    id: 'prt-cus-2',
-    company: 'Elbe Customs Brokerage GmbH',
-    role: 'customs',
-    serviceCategory: 'German Machinery & ENS Pre-Filing',
-    contactPerson: 'Katrin Weber',
-    email: 'k.weber@elbecustoms.de',
-    phone: '+49 40 2201 991',
-    location: 'Hamburg, Germany',
-    partnershipStatus: 'Pending',
-  },
-];
-
 const SECTIONS: { role: StakeholderRole; title: string }[] = [
   { role: 'transporter', title: 'Transporters' },
   { role: 'shipping_liner', title: 'Shipping Lines' },
   { role: 'customs', title: 'Customs Brokers' },
 ];
 
+function mapProviderRole(category: ProviderAccount['category']): StakeholderRole {
+  switch (category) {
+    case 'customs_broker':
+      return 'customs';
+    case 'shipping_line':
+      return 'shipping_liner';
+    case 'transporter':
+      return 'transporter';
+    case 'warehouse':
+      return 'warehouse';
+    case 'airline':
+      return 'airline';
+    case 'ground_handler':
+      return 'ground_handler';
+    case 'destination_agent':
+      return 'destination_agent';
+    case 'importer':
+      return 'importer';
+    default:
+      return 'freight_forwarder';
+  }
+}
+
 export const PartnerManagementPage: React.FC = () => {
   const { shipments, inviteStakeholder, addToast } = useApp();
+  const [partners, setPartners] = useState<PartnerRecord[]>([]);
+  const [loading, setLoading] = useState(true);
   const [profileTarget, setProfileTarget] = useState<PartnerRecord | null>(null);
   const [assignTarget, setAssignTarget] = useState<PartnerRecord | null>(null);
   const [selectedShipmentId, setSelectedShipmentId] = useState(shipments[0]?.id ?? '');
+
+  const loadPartners = useCallback(async () => {
+    setLoading(true);
+    try {
+      const resp = await fetchEcosystemProviders({});
+      const mapped: PartnerRecord[] = resp.providers.map((item) => ({
+        id: item.provider.provider_id,
+        company: item.provider.company_name,
+        role: mapProviderRole(item.provider.category),
+        serviceCategory: item.provider.services_offered[0] ?? 'Logistics Services',
+        contactPerson: item.provider.contact_name,
+        email: item.provider.contact_email,
+        phone: item.provider.contact_phone || 'Not provided',
+        location: [item.provider.location, item.provider.country].filter(Boolean).join(', '),
+        partnershipStatus:
+          item.provider.verification_status === 'verified' ? 'Accepted' : 'Pending',
+      }));
+      setPartners(mapped);
+    } catch {
+      setPartners([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPartners();
+  }, [loadPartners]);
 
   const handleAssignSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,85 +106,113 @@ export const PartnerManagementPage: React.FC = () => {
       <PageHeader
         eyebrow="Freight Forwarder Network"
         title="Partner Management"
-        description="Coordinate connected transporters, ocean shipping lines, and licensed customs brokers across your export corridors."
+        description="Coordinate registered transporters, ocean shipping lines, and licensed customs brokers across your export corridors."
+        actions={
+          <Link
+            to="/providers"
+            className="rounded-sm border border-[#DDD8D0] bg-white px-4 py-2 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7]"
+          >
+            Open Service Directory
+          </Link>
+        }
       />
 
-      {SECTIONS.map((sec) => {
-        const list = PARTNER_DIRECTORY.filter((p) => p.role === sec.role);
-        return (
-          <section key={sec.role} className="space-y-3">
-            <h2 className="font-serif text-xl font-semibold text-[#1A1A1A] border-b border-[#DDD8D0] pb-2">
-              {sec.title} ({list.length})
-            </h2>
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              {list.map((partner) => (
-                <div
-                  key={partner.id}
-                  className="border border-[#DDD8D0] bg-white p-5 flex flex-col justify-between space-y-4"
-                >
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
+      {loading ? (
+        <div className="border border-[#DDD8D0] bg-white p-8 text-center text-xs text-[#77736D]">
+          Loading registered logistics partners...
+        </div>
+      ) : partners.length === 0 ? (
+        <EmptyState
+          title="No service providers available yet."
+          description="Registered transporters, shipping lines, and customs brokers will appear here once they join LogiConnect."
+        />
+      ) : (
+        SECTIONS.map((sec) => {
+          const list = partners.filter((p) => p.role === sec.role);
+          return (
+            <section key={sec.role} className="space-y-3">
+              <h2 className="font-serif text-xl font-semibold text-[#1A1A1A] border-b border-[#DDD8D0] pb-2">
+                {sec.title} ({list.length})
+              </h2>
+              {list.length === 0 ? (
+                <p className="border border-dashed border-[#DDD8D0] bg-[#FAF8F5] p-4 text-xs text-[#77736D]">
+                  No {sec.title.toLowerCase()} registered yet.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {list.map((partner) => (
+                    <div
+                      key={partner.id}
+                      className="border border-[#DDD8D0] bg-white p-5 flex flex-col justify-between space-y-4"
+                    >
                       <div>
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-[#D94E28]">
-                          {partner.serviceCategory}
-                        </p>
-                        <h3 className="font-serif text-lg font-semibold text-[#1A1A1A] mt-0.5">
-                          {partner.company}
-                        </h3>
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#D94E28]">
+                              {partner.serviceCategory}
+                            </p>
+                            <h3 className="font-serif text-lg font-semibold text-[#1A1A1A] mt-0.5">
+                              {partner.company}
+                            </h3>
+                          </div>
+                          <StatusBadge status={partner.partnershipStatus} />
+                        </div>
+
+                        <div className="mt-3 space-y-1 text-xs text-[#57534E]">
+                          <p>
+                            Contact: <strong className="text-[#1A1A1A]">{partner.contactPerson}</strong>
+                          </p>
+                          <p className="flex items-center gap-1.5">
+                            <Mail className="h-3.5 w-3.5 text-[#77736D]" /> {partner.email}
+                          </p>
+                          <p className="flex items-center gap-1.5">
+                            <Phone className="h-3.5 w-3.5 text-[#77736D]" /> {partner.phone}
+                          </p>
+                          <p className="flex items-center gap-1.5">
+                            <MapPin className="h-3.5 w-3.5 text-[#77736D]" /> {partner.location}
+                          </p>
+                        </div>
                       </div>
-                      <StatusBadge status={partner.partnershipStatus} />
-                    </div>
 
-                    <div className="mt-3 space-y-1 text-xs text-[#57534E]">
-                      <p>Contact: <strong className="text-[#1A1A1A]">{partner.contactPerson}</strong></p>
-                      <p className="flex items-center gap-1.5">
-                        <Mail className="h-3.5 w-3.5 text-[#77736D]" /> {partner.email}
-                      </p>
-                      <p className="flex items-center gap-1.5">
-                        <Phone className="h-3.5 w-3.5 text-[#77736D]" /> {partner.phone}
-                      </p>
-                      <p className="flex items-center gap-1.5">
-                        <MapPin className="h-3.5 w-3.5 text-[#77736D]" /> {partner.location}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-[#DDD8D0]">
+                        <button
+                          type="button"
+                          onClick={() => setProfileTarget(partner)}
+                          className="rounded-sm border border-[#DDD8D0] bg-white px-3 py-1.5 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7]"
+                        >
+                          View Profile
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            addToast({
+                              title: `Message logged for ${partner.contactPerson}`,
+                              description: `Sent operational ping to ${partner.email}.`,
+                              variant: 'info',
+                            })
+                          }
+                          className="rounded-sm border border-[#DDD8D0] bg-white px-3 py-1.5 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7]"
+                        >
+                          Contact Partner
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAssignTarget(partner)}
+                          disabled={shipments.length === 0}
+                          className="ml-auto inline-flex items-center gap-1 rounded-sm bg-[#D94E28] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#BD411F] disabled:opacity-50"
+                        >
+                          <UserPlus className="h-3.5 w-3.5" />
+                          Assign to Shipment
+                        </button>
+                      </div>
                     </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-[#DDD8D0]">
-                    <button
-                      type="button"
-                      onClick={() => setProfileTarget(partner)}
-                      className="rounded-sm border border-[#DDD8D0] bg-white px-3 py-1.5 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7]"
-                    >
-                      View Profile
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        addToast({
-                          title: `Message logged for ${partner.contactPerson}`,
-                          description: `Sent operational ping to ${partner.email}.`,
-                          variant: 'info',
-                        })
-                      }
-                      className="rounded-sm border border-[#DDD8D0] bg-white px-3 py-1.5 text-xs font-medium text-[#1A1A1A] hover:bg-[#F0EDE7]"
-                    >
-                      Contact Partner
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAssignTarget(partner)}
-                      className="ml-auto inline-flex items-center gap-1 rounded-sm bg-[#D94E28] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#BD411F]"
-                    >
-                      <UserPlus className="h-3.5 w-3.5" />
-                      Assign to Shipment
-                    </button>
-                  </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          </section>
-        );
-      })}
+              )}
+            </section>
+          );
+        })
+      )}
 
       {/* View Profile Modal */}
       {profileTarget && (

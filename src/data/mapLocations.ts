@@ -2,7 +2,6 @@ import {
   AIPlan,
   ContainerAllocation,
   RouteOption,
-  SailingStatus,
   Shipment,
   TransportAssignment,
   TransportStage,
@@ -51,6 +50,8 @@ const PORT_COORDS: Record<string, Coord> = {
   INNSA: { lat: 18.9499, lng: 72.9512, label: 'Nhava Sheva / JNPT', code: 'INNSA' },
   INTUT: { lat: 8.755, lng: 78.1986, label: 'Tuticorin Port', code: 'INTUT' },
   INCOK: { lat: 9.9674, lng: 76.2674, label: 'Cochin Port', code: 'INCOK' },
+  MAA: { lat: 12.9941, lng: 80.1709, label: 'Chennai International Airport', code: 'MAA' },
+  DXB: { lat: 25.2532, lng: 55.3657, label: 'Dubai International Air Cargo', code: 'DXB' },
   HYD: { lat: 17.2403, lng: 78.4294, label: 'Hyderabad Air Cargo', code: 'HYD' },
   NLRTM: { lat: 51.9244, lng: 4.4777, label: 'Port of Rotterdam', code: 'NLRTM' },
   DEHAM: { lat: 53.5413, lng: 9.9658, label: 'Port of Hamburg', code: 'DEHAM' },
@@ -75,6 +76,7 @@ const CITY_COORDS: Record<string, Coord> = {
   cambridge: { lat: 52.2053, lng: 0.1218, label: 'Cambridge Science Park' },
   zaragoza: { lat: 41.6488, lng: -0.8891, label: 'Zaragoza Logistics Park' },
   'jebel ali': { lat: 24.9857, lng: 55.0273, label: 'Jebel Ali Free Zone' },
+  dubai: { lat: 25.2532, lng: 55.3657, label: 'Dubai, UAE' },
   frankfurt: { lat: 50.0379, lng: 8.5622, label: 'Frankfurt Airport Hub' },
   rotterdam: { lat: 51.9244, lng: 4.4777, label: 'Rotterdam Customs Zone' },
   hamburg: { lat: 53.5413, lng: 9.9658, label: 'Hamburg Customs Zone' },
@@ -113,8 +115,8 @@ function buildSeaWaypoints(origin: Coord, dest: Coord, transshipment?: Coord): [
     ];
   }
 
-  // India -> Europe maritime corridor via Suez & Gibraltar
-  if (origin.lng > 65 && dest.lng < 20 && origin.code !== 'HYD') {
+  // India -> Europe maritime corridor via Suez & Gibraltar (Sea only; Air takes direct air corridor)
+  if (origin.lng > 65 && dest.lng < 20 && origin.code !== 'HYD' && origin.code !== 'MAA') {
     const waypoints: [number, number][] = [
       [origin.lat, origin.lng],
       [8.2, 73.0],
@@ -144,20 +146,6 @@ function buildSeaWaypoints(origin: Coord, dest: Coord, transshipment?: Coord): [
     [origin.lat, origin.lng],
     [dest.lat, dest.lng],
   ];
-}
-
-function interpolateAlongPath(positions: [number, number][], ratio: number): [number, number] {
-  if (positions.length === 0) return [13.08, 80.29];
-  if (positions.length === 1 || ratio <= 0) return positions[0];
-  if (ratio >= 1) return positions[positions.length - 1];
-
-  const totalSegments = positions.length - 1;
-  const scaled = ratio * totalSegments;
-  const idx = Math.min(totalSegments - 1, Math.floor(scaled));
-  const frac = scaled - idx;
-  const [lat1, lng1] = positions[idx];
-  const [lat2, lng2] = positions[idx + 1];
-  return [lat1 + (lat2 - lat1) * frac, lng1 + (lng2 - lng1) * frac];
 }
 
 export function buildShipmentJourneyMapData(shipment: Shipment): {
@@ -389,7 +377,6 @@ export function buildTransporterMapData(assignment: TransportAssignment): {
     ],
     [dest.lat, dest.lng],
   ];
-  const vehiclePos = interpolateAlongPath(routePositions, ratio);
 
   const markers: MapMarkerPoint[] = [
     {
@@ -402,25 +389,12 @@ export function buildTransporterMapData(assignment: TransportAssignment): {
       details: [`Exporter: ${assignment.exporter}`, `Scheduled: ${assignment.pickupDate}`],
     },
     {
-      id: 'trn-vehicle',
-      label: `Vehicle ${assignment.vehicleNumber} (Demo GPS)`,
-      lat: vehiclePos[0],
-      lng: vehiclePos[1],
-      kind: 'vehicle',
-      subtitle: `Simulated Position · ${assignment.stage}`,
-      details: [
-        `Driver: ${assignment.driverName} (${assignment.driverPhone})`,
-        `Type: ${assignment.vehicleType}`,
-        `Target Arrival: ${assignment.deliveryDeadline}`,
-      ],
-    },
-    {
       id: 'trn-dest',
       label: assignment.deliveryLocation,
       lat: dest.lat,
       lng: dest.lng,
       kind: 'destination_port',
-      subtitle: 'Delivery Destination',
+      subtitle: `Delivery Destination · Stage: ${assignment.stage}`,
       details: [`Deadline: ${assignment.deliveryDeadline}`, `Assignment: ${assignment.assignmentCode}`],
     },
   ];
@@ -431,7 +405,7 @@ export function buildTransporterMapData(assignment: TransportAssignment): {
       label: `${assignment.pickupLocation} → ${assignment.deliveryLocation}`,
       positions: routePositions,
       variant: 'primary',
-      meta: `Simulated GPS · ${Math.round(ratio * 100)}% complete`,
+      meta: `Recorded Milestone Stage: ${assignment.stage} (Live GPS not connected)`,
     },
   ];
 
@@ -496,18 +470,6 @@ export function buildVesselTrackingMapData(
   const transship = PORT_COORDS.EGPSD; // Suez corridor node
   const seaPath = buildSeaWaypoints(originPort, destPort);
 
-  const sailingRatio: Record<SailingStatus, number> = {
-    Scheduled: 0.03,
-    'Booking Open': 0.05,
-    'Booking Confirmed': 0.08,
-    Departed: 0.25,
-    'In Transit': 0.56,
-    Arrived: 1.0,
-    Delayed: 0.42,
-  };
-  const ratio = sailingRatio[vessel.status] ?? 0.3;
-  const vesselPos = interpolateAlongPath(seaPath, ratio);
-
   const markers: MapMarkerPoint[] = [
     {
       id: 'vsl-pol',
@@ -529,22 +491,10 @@ export function buildVesselTrackingMapData(
             lng: transship.lng,
             kind: 'transshipment' as MapMarkerKind,
             subtitle: 'Canal / Transshipment Waypoint',
-            details: ['Suez Transit Corridor'],
+            details: ['Transit Corridor'],
           },
         ]
       : []),
-    {
-      id: 'vsl-live',
-      label: `${vessel.vesselName} (${vessel.voyageNumber})`,
-      lat: vesselPos[0],
-      lng: vesselPos[1],
-      kind: 'vessel',
-      subtitle: `Simulated Vessel Position · ${vessel.status}`,
-      details: [
-        `ETA: ${vessel.eta}`,
-        container ? `Container: ${container.containerNumber}` : `Voyage: ${vessel.voyageNumber}`,
-      ],
-    },
     {
       id: 'vsl-pod',
       label: destPort.label,
@@ -552,8 +502,11 @@ export function buildVesselTrackingMapData(
       lat: destPort.lat,
       lng: destPort.lng,
       kind: 'destination_port',
-      subtitle: 'Port of Discharge (POD)',
-      details: [`Estimated Arrival: ${vessel.eta}`],
+      subtitle: `Port of Discharge (POD) · Vessel ${vessel.vesselName}`,
+      details: [
+        `Voyage: ${vessel.voyageNumber} (${vessel.status})`,
+        container ? `Container: ${container.containerNumber}` : `Estimated Arrival: ${vessel.eta}`,
+      ],
     },
   ];
 

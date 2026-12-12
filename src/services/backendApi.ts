@@ -7,6 +7,7 @@ import {
   Shipment,
   StakeholderRole,
 } from '../types';
+import { getSessionAuthToken } from './ecosystemApi';
 
 export interface BackendHealth {
   status: 'ok';
@@ -85,7 +86,9 @@ function buildHeaders(
   role: StakeholderRole,
   extra?: Record<string, string>
 ): Record<string, string> {
+  const token = getSessionAuthToken();
   return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
     'X-Dev-Actor': actorId,
     'X-Dev-Role': toBackendRole(role),
     ...extra,
@@ -113,21 +116,14 @@ export async function checkBackendHealth(): Promise<BackendHealth | null> {
   }
 }
 
-const WORKSPACE_EXPORTER_ID = 'USR-EXPORTER-01';
-
-const ROLE_TO_DEMO_PARTNER: Partial<
-  Record<StakeholderRole, { partnerId: string; serviceType: string }>
-> = {
-  freight_forwarder: { partnerId: 'PTR-FF-001', serviceType: 'freight_forwarder' },
-  customs: { partnerId: 'PTR-OCB-001', serviceType: 'origin_customs_broker' },
-  transporter: { partnerId: 'PTR-TRN-001', serviceType: 'transporter' },
-};
-
 export async function generateBackendPlan(
   shipment: Shipment,
   actorId: string,
   role: StakeholderRole
 ): Promise<AIPlan | null> {
+  if (role !== 'exporter') {
+    return null;
+  }
   try {
     const mode =
       shipment.transportMode === 'Air Freight'
@@ -136,8 +132,7 @@ export async function generateBackendPlan(
           ? 'sea'
           : 'auto';
 
-    // Backend /planning/generate enforces exporter ownership; seed under canonical exporter ID
-    const exporterActorId = role === 'exporter' ? actorId : WORKSPACE_EXPORTER_ID;
+    const exporterActorId = actorId;
 
     const payload = {
       exporter_id: exporterActorId,
@@ -278,41 +273,8 @@ export async function generateBackendPlan(
       waypoints: [r.origin_port_code, ...r.transshipment_ports, r.destination_port_code],
     }));
 
-    const partners: PartnerOption[] = [
-      ...data.partner_recommendations.freight_forwarders.map((pt, i) => ({
-        id: pt.partner_id,
-        company: pt.organization_name,
-        role: 'freight_forwarder' as const,
-        headquarters: pt.service_areas[0] ?? 'Chennai',
-        corridorExperience: `Match ${pt.match_score.toFixed(0)}/100`,
-        onTimeRate: 'Advisory Demo',
-        activeCapacity: 'Demo Directory',
-        recommended: i === 0,
-        rationale: pt.reason,
-      })),
-      ...data.partner_recommendations.origin_customs_brokers.map((pt, i) => ({
-        id: pt.partner_id,
-        company: pt.organization_name,
-        role: 'customs' as const,
-        headquarters: pt.service_areas[0] ?? 'Chennai',
-        corridorExperience: `Match ${pt.match_score.toFixed(0)}/100`,
-        onTimeRate: 'Advisory Demo',
-        activeCapacity: 'Demo Directory',
-        recommended: i === 0,
-        rationale: pt.reason,
-      })),
-      ...data.partner_recommendations.transporters.map((pt, i) => ({
-        id: pt.partner_id,
-        company: pt.organization_name,
-        role: 'transporter' as const,
-        headquarters: pt.service_areas[0] ?? 'Chennai',
-        corridorExperience: `Match ${pt.match_score.toFixed(0)}/100`,
-        onTimeRate: 'Advisory Demo',
-        activeCapacity: 'Demo Directory',
-        recommended: i === 0,
-        rationale: pt.reason,
-      })),
-    ];
+    // Never expose fictional catalog partners from partners.json as real providers
+    const partners: PartnerOption[] = [];
 
     return {
       shipmentId: shipment.id,
@@ -349,50 +311,11 @@ export async function ensureBackendShipmentSeeded(
   actorId: string,
   role: StakeholderRole
 ): Promise<boolean> {
-  const plan = await generateBackendPlan(shipment, actorId, role);
-  if (!plan) return false;
-
-  // If acting as a collaborating partner, ensure an accepted collaboration exists on the backend
-  const partnerSpec = ROLE_TO_DEMO_PARTNER[role];
-  if (role !== 'exporter' && partnerSpec) {
-    try {
-      const inviteRes = await fetch('/api/v1/planning/collaborations/invite', {
-        method: 'POST',
-        headers: buildHeaders(WORKSPACE_EXPORTER_ID, 'exporter', {
-          'Content-Type': 'application/json',
-        }),
-        body: JSON.stringify({
-          shipment_id: shipment.reference,
-          partner_id: partnerSpec.partnerId,
-          partner_service_type: partnerSpec.serviceType,
-          partner_user_id: actorId,
-          invited_by: WORKSPACE_EXPORTER_ID,
-          requested_responsibility: `Workspace coordination for ${shipment.reference}`,
-        }),
-      });
-      if (inviteRes.ok) {
-        const inviteData = (await inviteRes.json()) as {
-          collaboration_id: string;
-          status?: string;
-        };
-        if (inviteData.collaboration_id && inviteData.status !== 'accepted') {
-          await fetch('/api/v1/planning/collaborations/respond', {
-            method: 'POST',
-            headers: buildHeaders(actorId, role, { 'Content-Type': 'application/json' }),
-            body: JSON.stringify({
-              collaboration_id: inviteData.collaboration_id,
-              partner_id: partnerSpec.partnerId,
-              partner_user_id: actorId,
-              response: 'accepted',
-            }),
-          });
-        }
-      }
-    } catch {
-      // Non-fatal: collaboration may already exist or backend RBAC handles it
-    }
+  if (role !== 'exporter') {
+    return true;
   }
-  return true;
+  const plan = await generateBackendPlan(shipment, actorId, role);
+  return Boolean(plan);
 }
 
 export async function createBackendTask(

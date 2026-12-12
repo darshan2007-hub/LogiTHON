@@ -4,6 +4,7 @@ import { Check, MessageSquare, X } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { StatusBadge } from '../../components/common/StatusBadge';
+import { EmptyState } from '../../components/common/EmptyState';
 import { BookingRequest } from '../../types';
 import { formatShortDate, formatWeight } from '../../utils/formatters';
 
@@ -11,6 +12,20 @@ export const BookingRequestsPage: React.FC = () => {
   const { bookings, respondToBooking } = useApp();
   const [clarifyTarget, setClarifyTarget] = useState<BookingRequest | null>(null);
   const [remarks, setRemarks] = useState('');
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const handleAction = async (
+    bookingId: string,
+    status: BookingRequest['status'],
+    note?: string
+  ) => {
+    setBusyId(bookingId);
+    try {
+      await respondToBooking(bookingId, status, note);
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -21,7 +36,12 @@ export const BookingRequestsPage: React.FC = () => {
       />
 
       <div className="space-y-4">
-        {bookings.map((bk) => (
+        {bookings.length === 0 ? (
+          <EmptyState
+            title="No shipping line booking requests yet."
+            description="Incoming ocean booking requests sent to your shipping line will appear here."
+          />
+        ) : bookings.map((bk) => (
           <div key={bk.id} className="border border-[#DDD8D0] bg-white p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DDD8D0] pb-3">
               <div className="flex flex-wrap items-center gap-2.5">
@@ -91,19 +111,21 @@ export const BookingRequestsPage: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => respondToBooking(bk.id, 'Rejected', 'Vessel deck slot full on requested ETD.')}
-                  className="inline-flex items-center gap-1.5 rounded-sm border border-[#EBBAB0] bg-[#FDF0ED] px-3 py-1.5 text-xs font-medium text-[#B42318] hover:bg-[#f9e1dc]"
+                  disabled={busyId === bk.id}
+                  onClick={() => void handleAction(bk.id, 'Rejected', 'Vessel deck slot full on requested ETD.')}
+                  className="inline-flex items-center gap-1.5 rounded-sm border border-[#EBBAB0] bg-[#FDF0ED] px-3 py-1.5 text-xs font-medium text-[#B42318] hover:bg-[#f9e1dc] disabled:opacity-50"
                 >
                   <X className="h-3.5 w-3.5" />
                   Reject
                 </button>
                 <button
                   type="button"
-                  onClick={() => respondToBooking(bk.id, 'Confirmed', 'Booking confirmed on scheduled vessel loop.')}
-                  className="inline-flex items-center gap-1.5 rounded-sm bg-[#1E5631] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#174427]"
+                  disabled={busyId === bk.id}
+                  onClick={() => void handleAction(bk.id, 'Confirmed', 'Booking confirmed on scheduled vessel loop.')}
+                  className="inline-flex items-center gap-1.5 rounded-sm bg-[#1E5631] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#174427] disabled:opacity-50"
                 >
                   <Check className="h-3.5 w-3.5" />
-                  Accept Booking
+                  {busyId === bk.id ? 'Saving...' : 'Accept Booking'}
                 </button>
               </div>
             </div>
@@ -135,11 +157,13 @@ export const BookingRequestsPage: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={busyId === clarifyTarget.id}
                 onClick={() => {
-                  respondToBooking(clarifyTarget.id, 'Info Requested', remarks);
+                  const target = clarifyTarget;
                   setClarifyTarget(null);
+                  void handleAction(target.id, 'Info Requested', remarks);
                 }}
-                className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white"
+                className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white disabled:opacity-50"
               >
                 Send Request
               </button>

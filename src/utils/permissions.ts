@@ -44,6 +44,18 @@ export function canManageWarehouse(role: StakeholderRole): boolean {
   return role === 'warehouse';
 }
 
+export function canManageAirline(role: StakeholderRole): boolean {
+  return role === 'airline';
+}
+
+export function canManageGroundHandling(role: StakeholderRole): boolean {
+  return role === 'ground_handler';
+}
+
+export function canManageDestination(role: StakeholderRole): boolean {
+  return role === 'destination_agent' || role === 'importer';
+}
+
 export function getAllowedShipmentStatuses(role: StakeholderRole): ShipmentStatus[] {
   switch (role) {
     case 'freight_forwarder':
@@ -67,5 +79,15 @@ export function getAllowedShipmentStatuses(role: StakeholderRole): ShipmentStatu
       return ['Booking Confirmed', 'In Transit', 'Action Required'];
     case 'warehouse':
       return ['Documentation', 'Booking Confirmed', 'In Transit', 'Cleared', 'Action Required'];
+    case 'airline':
+      return ['Booking Confirmed', 'In Transit', 'Action Required'];
+    case 'ground_handler':
+      return ['Documentation', 'Booking Confirmed', 'Cleared', 'Action Required'];
+    case 'destination_agent':
+    case 'importer':
+      return ['In Transit', 'Cleared', 'Action Required'];
+    case 'admin':
+    default:
+      return [];
   }
 }

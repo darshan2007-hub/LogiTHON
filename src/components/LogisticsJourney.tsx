@@ -17,6 +17,10 @@ import {
   ArrowUpRight,
   CheckCircle2,
   FileCheck2,
+  Globe2,
+  PackageCheck,
+  Plane,
+  ShieldCheck,
   Ship,
   Truck,
   Warehouse,
@@ -24,7 +28,18 @@ import {
 
 gsap.registerPlugin(ScrollTrigger);
 
-const STAGE_ICONS = [Warehouse, FileCheck2, Truck, CheckCircle2, Ship];
+const STAGE_ICONS = [
+  Warehouse,
+  FileCheck2,
+  Truck,
+  CheckCircle2,
+  Ship,
+  Warehouse,
+  Plane,
+  ShieldCheck,
+  Globe2,
+  PackageCheck,
+];
 
 interface LogisticsJourneyProps {
   onShipComplete: () => void;
@@ -285,8 +300,8 @@ export const LogisticsJourney: React.FC<LogisticsJourneyProps> = ({
               </div>
 
               <div className="lj-cards-track flex items-stretch gap-6 w-max my-auto pl-6">
-                {STAKEHOLDERS.map((s, idx) => {
-                  const Icon = STAGE_ICONS[idx];
+                {STAKEHOLDERS.slice(0, 5).map((s, idx) => {
+                  const Icon = STAGE_ICONS[idx] ?? Anchor;
                   return (
                     <div
                       key={s.id}
@@ -459,10 +474,10 @@ export const LogisticsJourney: React.FC<LogisticsJourneyProps> = ({
             </div>
           </div>
 
-          {/* 5 Stakeholder Sequential Rail */}
+          {/* Stakeholder Sequential Rail */}
           <div className="mt-8 space-y-4">
             {STAKEHOLDERS.map((s, idx) => {
-              const Icon = STAGE_ICONS[idx];
+              const Icon = STAGE_ICONS[idx] ?? Anchor;
               return (
                 <div
                   key={s.id}

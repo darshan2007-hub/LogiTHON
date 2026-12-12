@@ -145,7 +145,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           placeholder={
             placeholder ??
             (voiceMode
-              ? 'Speak or type command: "Check shipment EXP-2026-0418 and notify customer"...'
+              ? 'Speak or type command: "Check shipment status and notify customer"...'
               : 'Ask about documents, consignees, containers, customs...')
           }
           aria-label="Ask shipment question"

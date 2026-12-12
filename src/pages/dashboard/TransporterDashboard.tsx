@@ -162,6 +162,11 @@ export const TransporterDashboard: React.FC = () => {
               </Link>
             </div>
             <div className="overflow-x-auto border border-[#DDD8D0] bg-white">
+              {transportAssignments.length === 0 ? (
+                <p className="p-8 text-center text-xs text-[#77736D]">
+                  No assigned pickups or deliveries yet. Transport requests from exporters and forwarders will appear here.
+                </p>
+              ) : (
               <table className="w-full min-w-[780px] border-collapse text-left text-sm">
                 <thead>
                   <tr className="border-b border-[#DDD8D0] bg-[#F0EDE7]/70 text-[11px] font-semibold uppercase tracking-wider text-[#77736D]">
@@ -210,6 +215,7 @@ export const TransporterDashboard: React.FC = () => {
                   ))}
                 </tbody>
               </table>
+              )}
             </div>
           </section>
 

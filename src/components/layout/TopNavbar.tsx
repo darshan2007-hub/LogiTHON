@@ -26,6 +26,11 @@ const ROLE_ROUTES: Record<StakeholderRole, string> = {
   customs: '/dashboard/customs',
   shipping_liner: '/dashboard/liner',
   warehouse: '/dashboard/warehouse',
+  airline: '/dashboard/airline',
+  ground_handler: '/dashboard/ground-handler',
+  destination_agent: '/dashboard/destination',
+  importer: '/dashboard/destination',
+  admin: '/admin/verification',
 };
 
 export const TopNavbar: React.FC<TopNavbarProps> = ({ onOpenMobileMenu }) => {
@@ -78,7 +83,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({ onOpenMobileMenu }) => {
           title={
             backendStatus.connected
               ? `Connected to LogiTHON FastAPI 5-Agent Backend (${backendStatus.backend ?? 'json'} v${backendStatus.version ?? 'dev'})`
-              : 'Backend offline — running interactive local demo state'
+              : 'Backend offline — running local session'
           }
           className="hidden xl:flex items-center gap-1.5 border border-[#DDD8D0] bg-white px-2.5 py-1 text-[11px] font-medium text-[#57534E]"
         >
@@ -87,7 +92,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({ onOpenMobileMenu }) => {
               backendStatus.connected ? 'bg-[#28734D]' : 'bg-[#B77924]'
             }`}
           />
-          <span>{backendStatus.connected ? '5-Agent API' : 'Demo Local'}</span>
+          <span>{backendStatus.connected ? '5-Agent API' : 'Local Session'}</span>
         </div>
 
         {/* Read-only active stakeholder role badge */}
@@ -140,6 +145,13 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({ onOpenMobileMenu }) => {
                 </Link>
               </div>
               <div className="max-h-80 divide-y divide-[#DDD8D0] overflow-y-auto">
+                {ecoNotifications.length === 0 &&
+                unresolvedAlerts.length === 0 &&
+                activities.length === 0 ? (
+                  <p className="px-4 py-6 text-center text-xs text-[#77736D]">
+                    You&apos;re all caught up. Notifications will appear when shipments or service requests update.
+                  </p>
+                ) : null}
                 {ecoNotifications.slice(0, 4).map((ntf) => (
                   <Link
                     key={ntf.notification_id}

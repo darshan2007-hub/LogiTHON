@@ -110,6 +110,11 @@ export const LinerDashboard: React.FC = () => {
           </Link>
         </div>
         <div className="divide-y divide-[#DDD8D0]">
+          {bookings.length === 0 && (
+            <p className="p-6 text-center text-xs text-[#77736D]">
+              No vessel booking requests yet.
+            </p>
+          )}
           {bookings.map((bk) => (
             <div
               key={bk.id}
@@ -180,6 +185,11 @@ export const LinerDashboard: React.FC = () => {
               </Link>
             </div>
             <div className="overflow-x-auto border border-[#DDD8D0] bg-white">
+              {maritimeShipments.length === 0 ? (
+                <p className="p-8 text-center text-xs text-[#77736D]">
+                  No assigned sea freight shipments yet.
+                </p>
+              ) : (
               <table className="w-full min-w-[680px] border-collapse text-left text-sm">
                 <thead>
                   <tr className="border-b border-[#DDD8D0] bg-[#F0EDE7]/70 text-[11px] font-semibold uppercase tracking-wider text-[#77736D]">
@@ -229,6 +239,7 @@ export const LinerDashboard: React.FC = () => {
                   ))}
                 </tbody>
               </table>
+              )}
             </div>
           </section>
 

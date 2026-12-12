@@ -1,9 +1,87 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Check, Edit3 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Edit3, Sparkles } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { TransportMode } from '../../types';
+
+interface WizardError {
+  message: string;
+  step?: number;
+  fieldId?: string;
+  routeTo?: string;
+}
+
+const CATEGORY_DEFAULT_HS: Record<string, string> = {
+  'Agricultural & Food Products': '0904.11',
+  'Perishable Cargo': '0810.90',
+  'Temperature-Controlled Cargo': '0306.17',
+  'Dangerous Goods': '2901.10',
+  'Fragile Cargo': '7013.49',
+  'General Cargo': '3926.90',
+  'Industrial Machinery & Components': '8479.89',
+  'Pharmaceuticals & Medical Supplies': '3004.90',
+  'Textiles & Apparel': '5208.11',
+  'Electronics & Energy Systems': '8517.62',
+  'Chemicals & Specialty Materials': '2811.22',
+};
+
+const KEYWORD_HS_HINTS: Array<[RegExp, string]> = [
+  [/turmeric/i, '0910.30'],
+  [/cardamom/i, '0908.31'],
+  [/pepper|spice/i, '0904.11'],
+  [/coffee/i, '0901.11'],
+  [/tea/i, '0902.30'],
+  [/rice|grain/i, '1006.30'],
+  [/cotton|textile|apparel|garment/i, '5208.11'],
+  [/pharma|medicine|vaccine|tablet/i, '3004.90'],
+  [/machine|pump|valve|motor|turbine/i, '8479.89'],
+  [/electronic|solar|battery|chip|sensor/i, '8517.62'],
+  [/chemical|acid|resin|polymer/i, '2811.22'],
+];
+
+const PORT_LOCATION_HINTS: Array<[RegExp, { city: string; country: string }]> = [
+  [/chennai|inmaa|\bmaa\b/i, { city: 'Chennai, Tamil Nadu', country: 'India' }],
+  [/kochi|cochin|incok|\bcok\b/i, { city: 'Kochi, Kerala', country: 'India' }],
+  [/tuticorin|intut/i, { city: 'Thoothukudi, Tamil Nadu', country: 'India' }],
+  [/nhava sheva|jnpt|mumbai|\bbom\b/i, { city: 'Mumbai, Maharashtra', country: 'India' }],
+  [/hamburg|deham/i, { city: 'Hamburg', country: 'Germany' }],
+  [/frankfurt|\bfra\b/i, { city: 'Frankfurt', country: 'Germany' }],
+  [/rotterdam|nlrtm/i, { city: 'Rotterdam', country: 'Netherlands' }],
+  [/antwerp|beanr/i, { city: 'Antwerp', country: 'Belgium' }],
+  [/dubai|jebel ali|\bdxb\b|aedxb/i, { city: 'Dubai', country: 'UAE' }],
+  [/singapore|sgsin|\bsin\b/i, { city: 'Singapore', country: 'Singapore' }],
+  [/felixstowe|london|\blhr\b/i, { city: 'London', country: 'UK' }],
+  [/los angeles|uslax|\blax\b/i, { city: 'Los Angeles', country: 'USA' }],
+];
+
+function addDaysIso(isoDate: string, days: number): string {
+  if (!isoDate) return '';
+  const dt = new Date(`${isoDate}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return '';
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+function cleanCityFromProfile(rawLoc: string, country: string): string {
+  const clean = rawLoc.trim();
+  if (!clean) return 'Chennai, Tamil Nadu';
+  if (clean.toLowerCase() === country.trim().toLowerCase()) return 'Chennai, Tamil Nadu';
+  const suffix = `, ${country.trim()}`.toLowerCase();
+  if (clean.toLowerCase().endsWith(suffix)) {
+    return clean.slice(0, clean.length - suffix.length).trim() || 'Chennai, Tamil Nadu';
+  }
+  return clean;
+}
+
+function formatPlace(city: string, country: string): string {
+  const c = city.trim();
+  const cnt = country.trim();
+  if (!c) return cnt || '—';
+  if (!cnt) return c;
+  if (c.toLowerCase().includes(cnt.toLowerCase())) return c;
+  return `${c}, ${cnt}`;
+}
 
 const STEPS = [
   'Basic Information',
@@ -24,44 +102,192 @@ const SPECIAL_REQ_OPTIONS = [
 ];
 
 export const CreateShipmentPage: React.FC = () => {
-  const { createShipment } = useApp();
+  const { user, shipments, createEcosystemShipment } = useApp();
   const navigate = useNavigate();
 
   const [step, setStep] = useState(0);
-  const [errors, setErrors] = useState<string[]>([]);
+  const [errors, setErrors] = useState<WizardError[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+
+  // Track manual edits so smart auto-fill never overwrites user-customized fields
+  const [hsTouched, setHsTouched] = useState(false);
+  const [qtyTouched, setQtyTouched] = useState(false);
+  const [volTouched, setVolTouched] = useState(false);
+  const [destLocTouched, setDestLocTouched] = useState(false);
+  const [prefPortsTouched, setPrefPortsTouched] = useState(false);
+  const [etdTouched, setEtdTouched] = useState(false);
+  const [etaTouched, setEtaTouched] = useState(false);
 
   // Step 1
   const [name, setName] = useState('');
   const [reference, setReference] = useState(
-    `EXP-2026-${Math.floor(450 + Math.random() * 500)}`
+    `SHP-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 8999)}`
   );
   const [cargoDescription, setCargoDescription] = useState('');
   const [cargoCategory, setCargoCategory] = useState('Agricultural & Food Products');
-  const [hsCode, setHsCode] = useState('0904.11.20');
+  const [hsCode, setHsCode] = useState('0904.11');
 
   // Step 2
   const [quantity, setQuantity] = useState('');
-  const [weightKg, setWeightKg] = useState('12500');
-  const [volumeCbm, setVolumeCbm] = useState('24.5');
+  const [packagesCount, setPackagesCount] = useState('1');
+  const [weightKg, setWeightKg] = useState('');
+  const [lengthCm, setLengthCm] = useState('');
+  const [widthCm, setWidthCm] = useState('');
+  const [heightCm, setHeightCm] = useState('');
+  const [volumeCbm, setVolumeCbm] = useState('');
   const [packagingType, setPackagingType] = useState('20ft Dry Container (FCL)');
-  const [specialRequirements, setSpecialRequirements] = useState<string[]>([
-    'Moisture barrier / Desiccants',
-  ]);
+  const [specialRequirements, setSpecialRequirements] = useState<string[]>([]);
+  const [isDangerousGoods, setIsDangerousGoods] = useState(false);
+  const [dgUnNumber, setDgUnNumber] = useState('');
 
   // Step 3
   const [originCountry, setOriginCountry] = useState('India');
-  const [originLocation, setOriginLocation] = useState('');
+  const [originLocation, setOriginLocation] = useState(
+    cleanCityFromProfile(user.location || 'Chennai, Tamil Nadu', 'India')
+  );
   const [originPort, setOriginPort] = useState('Chennai Port (INMAA)');
   const [destinationCountry, setDestinationCountry] = useState('Germany');
-  const [destinationLocation, setDestinationLocation] = useState('');
+  const [destinationLocation, setDestinationLocation] = useState('Hamburg');
   const [destinationPort, setDestinationPort] = useState('Port of Hamburg (DEHAM)');
-  const [preferredPorts, setPreferredPorts] = useState('Chennai Port -> Port of Hamburg');
+  const [preferredPorts, setPreferredPorts] = useState('Chennai Port (INMAA) -> Port of Hamburg (DEHAM)');
+  const [shipperDetails, setShipperDetails] = useState(
+    [user.company, user.location].filter(Boolean).join(', ')
+  );
+  const [consigneeDetails, setConsigneeDetails] = useState('');
 
   // Step 4
   const [transportMode, setTransportMode] = useState<TransportMode>('Sea Freight');
-  const [expectedDeparture, setExpectedDeparture] = useState('2026-12-22');
-  const [expectedArrival, setExpectedArrival] = useState('2027-01-18');
+  const [serviceModeDetail, setServiceModeDetail] = useState<'FCL' | 'LCL'>('FCL');
+  const [containerQuantity, setContainerQuantity] = useState('1');
+  const [cargoReadyDate, setCargoReadyDate] = useState('');
+  const [expectedDeparture, setExpectedDeparture] = useState('');
+  const [expectedArrival, setExpectedArrival] = useState('');
   const [incoterms, setIncoterms] = useState('CIF Hamburg');
+
+  const isAirMode = transportMode === 'Air Freight';
+  const airVolumetricWeightKg = Number(
+    (
+      ((Number(lengthCm) || 0) *
+        (Number(widthCm) || 0) *
+        (Number(heightCm) || 0) *
+        (Number(packagesCount) || 1)) /
+      6000
+    ).toFixed(2)
+  );
+  const airChargeableWeightKg = Math.max(Number(weightKg) || 0, airVolumetricWeightKg || 0);
+
+  // Auto-fill HS Tariff Code when category or cargo description changes (if user hasn't manually edited HS code)
+  useEffect(() => {
+    if (hsTouched) return;
+    for (const [pattern, code] of KEYWORD_HS_HINTS) {
+      if (pattern.test(cargoDescription)) {
+        setHsCode(code);
+        return;
+      }
+    }
+    const fallbackHs = CATEGORY_DEFAULT_HS[cargoCategory];
+    if (fallbackHs) {
+      setHsCode(fallbackHs);
+    }
+  }, [cargoCategory, cargoDescription, hsTouched]);
+
+  // Auto-calculate Volume (CBM) from dimensions or weight (if user hasn't manually edited CBM)
+  useEffect(() => {
+    if (volTouched) return;
+    const l = Number(lengthCm) || 0;
+    const w = Number(widthCm) || 0;
+    const h = Number(heightCm) || 0;
+    const pkgs = Math.max(1, Number(packagesCount) || 1);
+    if (l > 0 && w > 0 && h > 0) {
+      const cbm = (l * w * h * pkgs) / 1_000_000;
+      setVolumeCbm(Math.max(0.1, Number(cbm.toFixed(2))).toString());
+    } else if (Number(weightKg) > 0) {
+      const estimatedCbm = Math.max(0.5, Number((Number(weightKg) / 450).toFixed(1)));
+      setVolumeCbm(estimatedCbm.toString());
+    }
+  }, [lengthCm, widthCm, heightCm, packagesCount, weightKg, volTouched]);
+
+  // Auto-fill Quantity summary from packagesCount + packagingType when left untouched
+  useEffect(() => {
+    if (qtyTouched) return;
+    const count = Number(packagesCount) || 0;
+    if (count > 0 && (isAirMode || packagingType)) {
+      setQuantity(`${count} × ${packagingType}`);
+    }
+  }, [packagesCount, packagingType, isAirMode, qtyTouched]);
+
+  // Auto-update preferred routing & destination location/country from ports when untouched
+  useEffect(() => {
+    if (!prefPortsTouched && originPort.trim() && destinationPort.trim()) {
+      setPreferredPorts(`${originPort.trim()} -> ${destinationPort.trim()}`);
+    }
+    if (!destLocTouched && destinationPort.trim()) {
+      for (const [pattern, hint] of PORT_LOCATION_HINTS) {
+        if (pattern.test(destinationPort)) {
+          setDestinationLocation(hint.city);
+          setDestinationCountry(hint.country);
+          break;
+        }
+      }
+    }
+  }, [originPort, destinationPort, prefPortsTouched, destLocTouched]);
+
+  // Auto-fill ETD and ETA when Cargo-Ready Date changes (if untouched)
+  useEffect(() => {
+    if (!cargoReadyDate) return;
+    const leadDays = isAirMode ? 1 : 3;
+    const transitDays = isAirMode ? 2 : 24;
+    if (!etdTouched) {
+      const autoEtd = addDaysIso(cargoReadyDate, leadDays);
+      setExpectedDeparture(autoEtd);
+      if (!etaTouched) {
+        setExpectedArrival(addDaysIso(autoEtd, transitDays));
+      }
+    } else if (!etaTouched && expectedDeparture) {
+      setExpectedArrival(addDaysIso(expectedDeparture, transitDays));
+    }
+  }, [cargoReadyDate, expectedDeparture, isAirMode, etdTouched, etaTouched]);
+
+  const handleModeSwitch = (mode: TransportMode) => {
+    setTransportMode(mode);
+    if (mode === 'Air Freight') {
+      setPackagingType('Active Thermal Air ULD');
+      setOriginPort('Chennai International Airport (MAA)');
+      setDestinationCountry('UAE');
+      setDestinationLocation('Dubai');
+      setDestinationPort('Dubai International Air Cargo (DXB)');
+      setPreferredPorts('Chennai Airport (MAA) -> Dubai Cargo (DXB)');
+      setIncoterms('CIP Dubai Airport');
+      setConsigneeDetails((prev) => prev || 'Emirates Botanicals & Diagnostics Trading LLC, Dubai');
+    } else {
+      setPackagingType('20ft Dry Container (FCL)');
+      setOriginPort('Chennai Port (INMAA)');
+      setDestinationCountry('Germany');
+      setDestinationLocation('Hamburg');
+      setDestinationPort('Port of Hamburg (DEHAM)');
+      setPreferredPorts('Chennai Port (INMAA) -> Port of Hamburg (DEHAM)');
+      setIncoterms('CIF Hamburg');
+    }
+  };
+
+  const applyPreviousShipmentDefaults = () => {
+    const prev = shipments[0];
+    if (!prev) return;
+    setCargoCategory(prev.cargoCategory || cargoCategory);
+    if (prev.hsCode) {
+      setHsCode(prev.hsCode);
+      setHsTouched(true);
+    }
+    setOriginCountry(prev.originCountry || originCountry);
+    setOriginLocation(cleanCityFromProfile(prev.originLocation || originLocation, prev.originCountry || originCountry));
+    setOriginPort(prev.originPort || originPort);
+    setDestinationCountry(prev.destinationCountry || destinationCountry);
+    setDestinationLocation(cleanCityFromProfile(prev.destinationLocation || destinationLocation, prev.destinationCountry || destinationCountry));
+    setDestinationPort(prev.destinationPort || destinationPort);
+    setDestLocTouched(true);
+    setIncoterms(prev.incoterms || incoterms);
+    if (prev.consigneeDetails) setConsigneeDetails(prev.consigneeDetails);
+  };
 
   // Step 5
   const [specialInstructions, setSpecialInstructions] = useState('');
@@ -73,29 +299,101 @@ export const CreateShipmentPage: React.FC = () => {
     );
   };
 
-  const validateStep = (targetStep: number): boolean => {
-    const errs: string[] = [];
+  const collectStepErrors = (targetStep: number): WizardError[] => {
+    const errs: WizardError[] = [];
     if (targetStep === 0) {
-      if (!name.trim()) errs.push('Shipment name is required.');
-      if (!reference.trim()) errs.push('Shipment reference is required.');
-      if (!cargoDescription.trim()) errs.push('Cargo description is required.');
+      if (!name.trim()) errs.push({ message: 'Shipment name is required.', step: 0, fieldId: 'shp-name' });
+      if (!reference.trim()) errs.push({ message: 'Shipment reference is required.', step: 0, fieldId: 'shp-ref' });
+      if (!cargoDescription.trim()) errs.push({ message: 'Cargo description is required.', step: 0, fieldId: 'shp-cargo-desc' });
     } else if (targetStep === 1) {
-      if (!quantity.trim()) errs.push('Cargo quantity is required.');
-      if (!weightKg || Number(weightKg) <= 0) errs.push('Enter a valid weight in kg.');
-      if (!volumeCbm || Number(volumeCbm) <= 0) errs.push('Enter a valid volume in m³.');
+      if (!quantity.trim()) errs.push({ message: 'Cargo quantity is required.', step: 1, fieldId: 'shp-qty' });
+      if (!weightKg || Number(weightKg) <= 0) errs.push({ message: 'Enter a valid weight in kg.', step: 1, fieldId: 'shp-weight' });
+      if (!volumeCbm || Number(volumeCbm) <= 0) errs.push({ message: 'Enter a valid volume in m³.', step: 1, fieldId: 'shp-volume' });
     } else if (targetStep === 2) {
-      if (!originCountry.trim() || !originLocation.trim())
-        errs.push('Origin country and location are required.');
-      if (!destinationCountry.trim() || !destinationLocation.trim())
-        errs.push('Destination country and location are required.');
+      if (!originCountry.trim() || !originLocation.trim()) {
+        errs.push({
+          message: 'Origin country and location are required.',
+          step: 2,
+          fieldId: !originCountry.trim() ? 'shp-origin-country' : 'shp-origin-city',
+        });
+      }
+      if (!destinationCountry.trim() || !destinationLocation.trim()) {
+        errs.push({
+          message: 'Destination country and location are required.',
+          step: 2,
+          fieldId: !destinationCountry.trim() ? 'shp-dest-country' : 'shp-dest-city',
+        });
+      }
+      if (!originPort.trim() || !destinationPort.trim()) {
+        errs.push({
+          message: isAirMode
+            ? 'Origin and destination airports are required.'
+            : 'Origin and destination seaports are required.',
+          step: 2,
+          fieldId: !originPort.trim() ? 'shp-origin-port' : 'shp-dest-port',
+        });
+      }
+      if (
+        originPort.trim() &&
+        destinationPort.trim() &&
+        originPort.trim().toLowerCase() === destinationPort.trim().toLowerCase()
+      ) {
+        errs.push({
+          message: 'Origin and destination ports/airports must be different.',
+          step: 2,
+          fieldId: 'shp-dest-port',
+        });
+      }
     } else if (targetStep === 3) {
-      if (!expectedDeparture || !expectedArrival)
-        errs.push('Expected departure and arrival dates are required.');
-      if (expectedArrival < expectedDeparture)
-        errs.push('Expected arrival cannot precede departure date.');
+      if (!cargoReadyDate) errs.push({ message: 'Cargo-ready date is required.', step: 3, fieldId: 'shp-cargo-ready' });
+      if (!expectedDeparture || !expectedArrival) {
+        errs.push({
+          message: 'Preferred departure and target arrival dates are required.',
+          step: 3,
+          fieldId: !expectedDeparture ? 'shp-etd' : 'shp-eta',
+        });
+      }
+      if (expectedDeparture && expectedArrival && expectedArrival < expectedDeparture) {
+        errs.push({
+          message: 'Target arrival cannot precede departure date.',
+          step: 3,
+          fieldId: 'shp-eta',
+        });
+      }
+      if (!isAirMode && (!containerQuantity || Number(containerQuantity) < 1)) {
+        errs.push({
+          message: 'Container quantity must be at least 1.',
+          step: 3,
+          fieldId: 'shp-container-qty',
+        });
+      }
     }
+    return errs;
+  };
+
+  const validateStep = (targetStep: number): boolean => {
+    const errs = collectStepErrors(targetStep);
     setErrors(errs);
     return errs.length === 0;
+  };
+
+  const jumpToError = (err: WizardError) => {
+    if (err.routeTo) {
+      navigate(err.routeTo);
+      return;
+    }
+    if (err.step !== undefined) {
+      setStep(err.step);
+      if (err.fieldId) {
+        window.setTimeout(() => {
+          const el = document.getElementById(err.fieldId!);
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.focus();
+          }
+        }, 70);
+      }
+    }
   };
 
   const handleNext = () => {
@@ -104,41 +402,88 @@ export const CreateShipmentPage: React.FC = () => {
     }
   };
 
-  const handleConfirm = () => {
-    const created = createShipment({
-      reference: reference.trim(),
-      name: name.trim(),
-      cargoDescription: cargoDescription.trim(),
-      cargoCategory,
-      quantity: quantity.trim(),
-      weightKg: Number(weightKg),
-      volumeCbm: Number(volumeCbm),
-      packagingType,
-      specialRequirements,
-      originCountry: originCountry.trim(),
-      originLocation: originLocation.trim(),
-      originPort: originPort.trim(),
-      destinationCountry: destinationCountry.trim(),
-      destinationLocation: destinationLocation.trim(),
-      destinationPort: destinationPort.trim(),
-      preferredPorts: preferredPorts.trim() || `${originPort} -> ${destinationPort}`,
-      transportMode,
-      expectedDeparture,
-      expectedArrival,
-      specialInstructions: specialInstructions.trim() || 'Standard export handling.',
-      notes: notes.trim(),
-      incoterms: incoterms.trim() || 'FOB',
-      hsCode: hsCode.trim() || '0000.00',
-    });
-    navigate(`/shipments/${created.id}`);
+  const handleConfirm = async () => {
+    const allErrs = [0, 1, 2, 3].flatMap((idx) => collectStepErrors(idx));
+    if (allErrs.length > 0) {
+      setErrors(allErrs);
+      jumpToError(allErrs[0]);
+      return;
+    }
+    setErrors([]);
+    setSubmitting(true);
+    try {
+      const created = await createEcosystemShipment({
+        reference: reference.trim(),
+        name: name.trim(),
+        cargoDescription: cargoDescription.trim(),
+        cargoCategory,
+        quantity: quantity.trim(),
+        weightKg: Number(weightKg),
+        volumeCbm: Number(volumeCbm),
+        packagingType,
+        specialRequirements,
+        originCountry: originCountry.trim(),
+        originLocation: originLocation.trim(),
+        originPort: originPort.trim(),
+        destinationCountry: destinationCountry.trim(),
+        destinationLocation: destinationLocation.trim(),
+        destinationPort: destinationPort.trim(),
+        preferredPorts: preferredPorts.trim() || `${originPort} -> ${destinationPort}`,
+        transportMode,
+        expectedDeparture,
+        expectedArrival,
+        specialInstructions: specialInstructions.trim() || 'Standard export handling.',
+        notes: notes.trim(),
+        incoterms: incoterms.trim() || 'FOB',
+        hsCode: hsCode.trim() || CATEGORY_DEFAULT_HS[cargoCategory] || '0000.00',
+        packagesCount: Number(packagesCount) || undefined,
+        chargeableWeightKg: isAirMode ? airChargeableWeightKg : undefined,
+        dimensionsCm: lengthCm && widthCm && heightCm ? `${lengthCm} x ${widthCm} x ${heightCm} cm` : undefined,
+        cargoReadyDate,
+        serviceModeDetail: isAirMode ? undefined : serviceModeDetail,
+        containerQuantity: isAirMode ? undefined : Number(containerQuantity) || 1,
+        preferredVesselDate: isAirMode ? undefined : expectedDeparture,
+        preferredFlightDate: isAirMode ? expectedDeparture : undefined,
+        shipperDetails: shipperDetails.trim() || undefined,
+        consigneeDetails: consigneeDetails.trim() || undefined,
+        isDangerousGoods,
+        dgUnNumber: isDangerousGoods ? dgUnNumber.trim() : undefined,
+      });
+      navigate(`/shipments/${created.shipment_id}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to create shipment.';
+      const isAuthErr = /auth|sign in|token|401|expired/i.test(msg);
+      const isPortErr = /port|origin|destination/i.test(msg);
+      setErrors([
+        isAuthErr
+          ? { message: `${msg} Click here to sign in and continue.`, routeTo: '/login' }
+          : isPortErr
+            ? { message: msg, step: 2, fieldId: 'shp-dest-port' }
+            : { message: msg, step: 0, fieldId: 'shp-name' },
+      ]);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 pb-24">
       <PageHeader
         eyebrow="New Export Consignment"
         title="Create Shipment"
         description="Register cargo specifications, route preferences, and schedule details to initialize a shared stakeholder workspace."
+        actions={
+          shipments.length > 0 ? (
+            <button
+              type="button"
+              onClick={applyPreviousShipmentDefaults}
+              className="inline-flex items-center gap-1.5 rounded-sm border border-[#DDD8D0] bg-white px-3.5 py-2 text-xs font-medium text-[#1A1A1A] hover:border-[#D94E28]"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#D94E28]" />
+              Auto-Fill Corridor from Last Shipment
+            </button>
+          ) : undefined
+        }
       />
 
       {/* Horizontal Step Indicator */}
@@ -186,9 +531,23 @@ export const CreateShipmentPage: React.FC = () => {
       </div>
 
       {errors.length > 0 && (
-        <div className="border border-[#EBBAB0] bg-[#FDF0ED] px-4 py-3 text-xs text-[#B42318] space-y-1">
-          {errors.map((err) => (
-            <p key={err}>• {err}</p>
+        <div className="border border-[#EBBAB0] bg-[#FDF0ED] px-4 py-3 text-xs text-[#B42318] space-y-1.5">
+          {errors.map((err, idx) => (
+            <button
+              key={`${err.message}-${idx}`}
+              type="button"
+              onClick={() => jumpToError(err)}
+              className="flex w-full items-center justify-between text-left hover:underline"
+            >
+              <span>• {err.message}</span>
+              <span className="ml-3 shrink-0 font-semibold text-[#9A3316]">
+                {err.routeTo
+                  ? 'Go to Sign In →'
+                  : err.step !== undefined
+                    ? `Jump to Step ${err.step + 1} →`
+                    : ''}
+              </span>
+            </button>
           ))}
         </div>
       )}
@@ -198,14 +557,38 @@ export const CreateShipmentPage: React.FC = () => {
         {step === 0 && (
           <div className="space-y-5 max-w-3xl">
             <h2 className="font-serif text-xl font-semibold text-[#1A1A1A]">
-              Step 1 — Basic Information
+              Step 1 — Basic Information & Mode Selection
             </h2>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {(['Sea Freight', 'Air Freight'] as TransportMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => handleModeSwitch(mode)}
+                  className={`rounded-sm border p-3.5 text-left transition-colors ${
+                    transportMode === mode
+                      ? 'border-[#D94E28] bg-[#FDF4ED]'
+                      : 'border-[#DDD8D0] bg-[#FAF8F5] hover:bg-white'
+                  }`}
+                >
+                  <p className="text-xs font-semibold uppercase tracking-wider text-[#1A1A1A]">
+                    {mode === 'Sea Freight' ? 'SEA_FREIGHT · Ocean Container' : 'AIR_FREIGHT · Airline Air Cargo'}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#77736D]">
+                    {mode === 'Sea Freight'
+                      ? 'Ports, FCL/LCL containers, Shipping Line bookings & Bill of Lading.'
+                      : 'Airports, package dimensions, chargeable weight, ULDs, MAWB/HAWB & flights.'}
+                  </p>
+                </button>
+              ))}
+            </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
                   Shipment Name *
                 </label>
                 <input
+                  id="shp-name"
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -218,6 +601,7 @@ export const CreateShipmentPage: React.FC = () => {
                   Shipment Reference *
                 </label>
                 <input
+                  id="shp-ref"
                   type="text"
                   value={reference}
                   onChange={(e) => setReference(e.target.value)}
@@ -237,6 +621,11 @@ export const CreateShipmentPage: React.FC = () => {
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:outline-none"
                 >
                   <option>Agricultural & Food Products</option>
+                  <option>Perishable Cargo</option>
+                  <option>Temperature-Controlled Cargo</option>
+                  <option>Dangerous Goods</option>
+                  <option>Fragile Cargo</option>
+                  <option>General Cargo</option>
                   <option>Industrial Machinery & Components</option>
                   <option>Pharmaceuticals & Medical Supplies</option>
                   <option>Textiles & Apparel</option>
@@ -246,15 +635,22 @@ export const CreateShipmentPage: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
-                  HS Tariff Code
+                  HS Tariff Code {!hsTouched && hsCode ? '(Suggested — confirm against product tariff)' : ''}
                 </label>
                 <input
+                  id="shp-hs"
                   type="text"
                   value={hsCode}
-                  onChange={(e) => setHsCode(e.target.value)}
+                  onChange={(e) => {
+                    setHsTouched(true);
+                    setHsCode(e.target.value);
+                  }}
                   placeholder="e.g. 0908.31.10"
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 font-mono text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
+                <p className="mt-1 text-[10px] text-[#77736D]">
+                  Suggested from category/keywords — please confirm the authoritative HS code based on your exact product.
+                </p>
               </div>
             </div>
 
@@ -263,6 +659,7 @@ export const CreateShipmentPage: React.FC = () => {
                 Cargo Description *
               </label>
               <textarea
+                id="shp-cargo-desc"
                 rows={3}
                 value={cargoDescription}
                 onChange={(e) => setCargoDescription(e.target.value)}
@@ -284,9 +681,13 @@ export const CreateShipmentPage: React.FC = () => {
                   Quantity & Units *
                 </label>
                 <input
+                  id="shp-qty"
                   type="text"
                   value={quantity}
-                  onChange={(e) => setQuantity(e.target.value)}
+                  onChange={(e) => {
+                    setQtyTouched(true);
+                    setQuantity(e.target.value);
+                  }}
                   placeholder="e.g. 320 Bags (16 Pallets)"
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
@@ -296,6 +697,7 @@ export const CreateShipmentPage: React.FC = () => {
                   Gross Weight (kg) *
                 </label>
                 <input
+                  id="shp-weight"
                   type="number"
                   min="1"
                   value={weightKg}
@@ -305,14 +707,18 @@ export const CreateShipmentPage: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
-                  Volume (m³) *
+                  Volume (m³) * {!volTouched && volumeCbm ? '(Estimated)' : ''}
                 </label>
                 <input
+                  id="shp-volume"
                   type="number"
                   min="0.1"
                   step="0.1"
                   value={volumeCbm}
-                  onChange={(e) => setVolumeCbm(e.target.value)}
+                  onChange={(e) => {
+                    setVolTouched(true);
+                    setVolumeCbm(e.target.value);
+                  }}
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm tabular-nums focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -327,14 +733,101 @@ export const CreateShipmentPage: React.FC = () => {
                 onChange={(e) => setPackagingType(e.target.value)}
                 className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:outline-none"
               >
-                <option>20ft Dry Container (FCL)</option>
-                <option>40ft High Cube Container</option>
-                <option>20ft Reefer Container</option>
-                <option>ISPM-15 Certified Timber Crates (LCL)</option>
-                <option>Active Thermal Air ULD</option>
-                <option>20ft Ventilated Container</option>
+                {isAirMode ? (
+                  <>
+                    <option>Active Thermal Air ULD</option>
+                    <option>AKE / LD3 Air Cargo Container</option>
+                    <option>PMC Air Cargo Pallet</option>
+                    <option>IATA Fiberboard & Wooden Crates</option>
+                  </>
+                ) : (
+                  <>
+                    <option>20ft Dry Container (FCL)</option>
+                    <option>40ft High Cube Container</option>
+                    <option>20ft Reefer Container</option>
+                    <option>ISPM-15 Certified Timber Crates (LCL)</option>
+                    <option>20ft Ventilated Container</option>
+                  </>
+                )}
               </select>
             </div>
+
+            {isAirMode && (
+              <div className="rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold text-[#1A1A1A]">
+                    Air Cargo Dimensions & Chargeable Weight (6,000 cm³/kg)
+                  </p>
+                  <span className="text-xs font-semibold text-[#D94E28]">
+                    Chargeable: {airChargeableWeightKg.toFixed(1)} kg
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">Packages *</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={packagesCount}
+                      onChange={(e) => setPackagesCount(e.target.value)}
+                      className="w-full rounded-sm border border-[#DDD8D0] bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">Length (cm)</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={lengthCm}
+                      onChange={(e) => setLengthCm(e.target.value)}
+                      className="w-full rounded-sm border border-[#DDD8D0] bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">Width (cm)</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={widthCm}
+                      onChange={(e) => setWidthCm(e.target.value)}
+                      className="w-full rounded-sm border border-[#DDD8D0] bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1">Height (cm)</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={heightCm}
+                      onChange={(e) => setHeightCm(e.target.value)}
+                      className="w-full rounded-sm border border-[#DDD8D0] bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isDangerousGoods}
+                      onChange={(e) => setIsDangerousGoods(e.target.checked)}
+                      className="accent-[#D94E28]"
+                    />
+                    <span className="font-medium text-[#1A1A1A]">
+                      IATA Dangerous Goods (Requires Shipper&apos;s DGD)
+                    </span>
+                  </label>
+                  {isDangerousGoods && (
+                    <input
+                      type="text"
+                      value={dgUnNumber}
+                      onChange={(e) => setDgUnNumber(e.target.value)}
+                      placeholder="UN Number (e.g. UN 3373)"
+                      className="rounded-sm border border-[#D94E28] bg-white px-2.5 py-1 text-xs"
+                    />
+                  )}
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-medium text-[#1A1A1A] mb-2">
@@ -378,6 +871,7 @@ export const CreateShipmentPage: React.FC = () => {
                   Origin Country *
                 </label>
                 <input
+                  id="shp-origin-country"
                   type="text"
                   value={originCountry}
                   onChange={(e) => setOriginCountry(e.target.value)}
@@ -389,6 +883,7 @@ export const CreateShipmentPage: React.FC = () => {
                   Origin City / Factory Location *
                 </label>
                 <input
+                  id="shp-origin-city"
                   type="text"
                   value={originLocation}
                   onChange={(e) => setOriginLocation(e.target.value)}
@@ -404,9 +899,13 @@ export const CreateShipmentPage: React.FC = () => {
                   Destination Country *
                 </label>
                 <input
+                  id="shp-dest-country"
                   type="text"
                   value={destinationCountry}
-                  onChange={(e) => setDestinationCountry(e.target.value)}
+                  onChange={(e) => {
+                    setDestLocTouched(true);
+                    setDestinationCountry(e.target.value);
+                  }}
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -415,9 +914,13 @@ export const CreateShipmentPage: React.FC = () => {
                   Destination City / Consignee Hub *
                 </label>
                 <input
+                  id="shp-dest-city"
                   type="text"
                   value={destinationLocation}
-                  onChange={(e) => setDestinationLocation(e.target.value)}
+                  onChange={(e) => {
+                    setDestLocTouched(true);
+                    setDestinationLocation(e.target.value);
+                  }}
                   placeholder="e.g. Munich Distribution Park"
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
@@ -427,9 +930,10 @@ export const CreateShipmentPage: React.FC = () => {
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
-                  Origin Port / Airport
+                  {isAirMode ? 'Origin Airport (IATA) *' : 'Origin Sea Port *'}
                 </label>
                 <input
+                  id="shp-origin-port"
                   type="text"
                   value={originPort}
                   onChange={(e) => setOriginPort(e.target.value)}
@@ -438,12 +942,39 @@ export const CreateShipmentPage: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
-                  Destination Port / Airport
+                  {isAirMode ? 'Destination Airport (IATA) *' : 'Destination Sea Port *'}
                 </label>
                 <input
+                  id="shp-dest-port"
                   type="text"
                   value={destinationPort}
                   onChange={(e) => setDestinationPort(e.target.value)}
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                  Shipper Legal Details
+                </label>
+                <input
+                  type="text"
+                  value={shipperDetails}
+                  onChange={(e) => setShipperDetails(e.target.value)}
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                  Consignee / Receiver Details
+                </label>
+                <input
+                  type="text"
+                  value={consigneeDetails}
+                  onChange={(e) => setConsigneeDetails(e.target.value)}
+                  placeholder="Consignee name & destination facility"
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -456,7 +987,10 @@ export const CreateShipmentPage: React.FC = () => {
               <input
                 type="text"
                 value={preferredPorts}
-                onChange={(e) => setPreferredPorts(e.target.value)}
+                onChange={(e) => {
+                  setPrefPortsTouched(true);
+                  setPreferredPorts(e.target.value);
+                }}
                 className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
               />
             </div>
@@ -497,26 +1031,78 @@ export const CreateShipmentPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {!isAirMode && (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                    Load Mode (FCL / LCL)
+                  </label>
+                  <select
+                    value={serviceModeDetail}
+                    onChange={(e) => setServiceModeDetail(e.target.value as 'FCL' | 'LCL')}
+                    className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:outline-none"
+                  >
+                    <option value="FCL">FCL (Full Container Load)</option>
+                    <option value="LCL">LCL (Less than Container Load)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                    Container Quantity
+                  </label>
+                  <input
+                    id="shp-container-qty"
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={containerQuantity}
+                    onChange={(e) => setContainerQuantity(e.target.value)}
+                    className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
                 <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
-                  Expected Departure Date *
+                  Cargo-Ready Date *
                 </label>
                 <input
+                  id="shp-cargo-ready"
                   type="date"
-                  value={expectedDeparture}
-                  onChange={(e) => setExpectedDeparture(e.target.value)}
+                  value={cargoReadyDate}
+                  onChange={(e) => setCargoReadyDate(e.target.value)}
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
-                  Expected Arrival Date *
+                  {isAirMode ? 'Preferred Flight Departure *' : 'Expected Departure Date *'}
                 </label>
                 <input
+                  id="shp-etd"
+                  type="date"
+                  value={expectedDeparture}
+                  onChange={(e) => {
+                    setEtdTouched(true);
+                    setExpectedDeparture(e.target.value);
+                  }}
+                  className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                  {isAirMode ? 'Target Airport Arrival *' : 'Expected Arrival Date *'}
+                </label>
+                <input
+                  id="shp-eta"
                   type="date"
                   value={expectedArrival}
-                  onChange={(e) => setExpectedArrival(e.target.value)}
+                  onChange={(e) => {
+                    setEtaTouched(true);
+                    setExpectedArrival(e.target.value);
+                  }}
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -576,7 +1162,7 @@ export const CreateShipmentPage: React.FC = () => {
                   rows: [
                     ['Shipment Name', name],
                     ['Reference', reference],
-                    ['Category / HS', `${cargoCategory} (${hsCode})`],
+                    ['Category / HS', `${cargoCategory}${hsCode ? ` (${hsCode})` : ''}`],
                     ['Description', cargoDescription],
                   ],
                 },
@@ -594,8 +1180,8 @@ export const CreateShipmentPage: React.FC = () => {
                   title: 'Route Information',
                   editStep: 2,
                   rows: [
-                    ['Origin', `${originLocation}, ${originCountry}`],
-                    ['Destination', `${destinationLocation}, ${destinationCountry}`],
+                    ['Origin', formatPlace(originLocation, originCountry)],
+                    ['Destination', formatPlace(destinationLocation, destinationCountry)],
                     ['Ports', `${originPort} → ${destinationPort}`],
                     ['Preferred Routing', preferredPorts],
                   ],
@@ -669,11 +1255,12 @@ export const CreateShipmentPage: React.FC = () => {
           ) : (
             <button
               type="button"
+              disabled={submitting}
               onClick={handleConfirm}
-              className="inline-flex items-center gap-1.5 rounded-sm bg-[#D94E28] px-6 py-2.5 text-xs font-medium text-white hover:bg-[#BD411F]"
+              className="inline-flex items-center gap-1.5 rounded-sm bg-[#D94E28] px-6 py-2.5 text-xs font-medium text-white hover:bg-[#BD411F] disabled:opacity-50"
             >
               <Check className="h-4 w-4" />
-              Confirm & Create Shipment
+              {submitting ? 'Creating Shipment...' : 'Confirm & Create Shipment'}
             </button>
           )}
         </div>

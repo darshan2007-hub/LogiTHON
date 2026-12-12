@@ -98,44 +98,50 @@ export const CustomsDashboard: React.FC = () => {
             <div className="flex items-center justify-between border-b border-[#DDD8D0] pb-3">
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#77736D]">
-                  Customs Clearance Pipeline · EXP-2026-0418
+                  {shipments[0]
+                    ? `Customs Clearance Pipeline · ${shipments[0].reference}`
+                    : 'Customs Clearance Pipeline'}
                 </p>
                 <h2 className="font-serif text-lg font-semibold text-[#1A1A1A]">
-                  7-Stage Clearance Overview
+                  Clearance Overview
                 </h2>
               </div>
               <Link to="/clearance" className="text-xs font-medium text-[#D94E28] hover:underline">
                 Manage declarations
               </Link>
             </div>
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
-              {[
-                { label: 'Documents Received', state: 'done' },
-                { label: 'Document Verification', state: 'done' },
-                { label: 'Declaration Prepared', state: 'done' },
-                { label: 'Customs Submission', state: 'done' },
-                { label: 'Customs Examination', state: 'active' },
-                { label: 'Duty / Regulatory Processing', state: 'pending' },
-                { label: 'Customs Cleared', state: 'pending' },
-              ].map((st, idx) => (
-                <div
-                  key={st.label}
-                  className={`border p-2.5 text-[11px] ${
-                    st.state === 'done'
-                      ? 'border-[#B8D6C1] bg-[#EEF5F0]'
-                      : st.state === 'active'
-                        ? 'border-[#D94E28] bg-[#FDF4ED]'
+            {!shipments[0] ? (
+              <p className="py-4 text-xs text-[#77736D]">
+                No assigned clearance requests yet. Shipments assigned to your customs brokerage will track here.
+              </p>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
+                {[
+                  { label: 'Documents Received', done: documents.some((d) => d.shipmentId === shipments[0].id) },
+                  { label: 'Document Verification', done: documents.some((d) => d.shipmentId === shipments[0].id && (d.reviewStatus === 'Approved' || d.reviewStatus === 'Validated')) },
+                  { label: 'Declaration Prepared', done: shipments[0].status === 'Customs Review' || shipments[0].status === 'Cleared' },
+                  { label: 'Customs Submission', done: shipments[0].status === 'Customs Review' || shipments[0].status === 'Cleared' },
+                  { label: 'Customs Examination', done: shipments[0].status === 'Cleared' },
+                  { label: 'Regulatory Release', done: shipments[0].status === 'Cleared' },
+                  { label: 'Customs Cleared', done: shipments[0].status === 'Cleared' },
+                ].map((st, idx) => (
+                  <div
+                    key={st.label}
+                    className={`border p-2.5 text-[11px] ${
+                      st.done
+                        ? 'border-[#B8D6C1] bg-[#EEF5F0]'
                         : 'border-[#DDD8D0] bg-[#FAF8F5] text-[#77736D]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between font-mono text-[10px]">
-                    <span>0{idx + 1}</span>
-                    {st.state === 'done' && <CheckCircle2 className="h-3 w-3 text-[#1E5631]" />}
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-mono text-[10px]">
+                      <span>0{idx + 1}</span>
+                      {st.done && <CheckCircle2 className="h-3 w-3 text-[#1E5631]" />}
+                    </div>
+                    <p className="mt-1 font-medium text-[#1A1A1A] leading-snug">{st.label}</p>
                   </div>
-                  <p className="mt-1 font-medium text-[#1A1A1A] leading-snug">{st.label}</p>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* Documents Requiring Review */}

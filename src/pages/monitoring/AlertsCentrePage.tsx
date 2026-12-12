@@ -48,18 +48,19 @@ export const AlertsCentrePage: React.FC = () => {
         }
       />
 
-      {/* Explicit Distinction Banner: Live Operational vs Simulated Demo States */}
-      <div className="flex flex-col gap-3 border border-[#DDD8D0] bg-[#F0EDE7] p-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-start gap-2.5 text-xs text-[#1A1A1A]">
-          <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#D94E28]" />
-          <p>
-            <strong>Operational vs. Simulated Transparency:</strong>{' '}
-            <span className="text-[#57534E]">
-              Items tagged <strong>Live Workspace</strong> reflect real document, task, and invitation state in this session ({liveCount} open). Items tagged <strong>Simulated Scenario</strong> demonstrate external vessel/tarmac contingencies ({simCount} open).
-            </span>
-          </p>
+      {alerts.length > 0 && (
+        <div className="flex flex-col gap-3 border border-[#DDD8D0] bg-[#F0EDE7] p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-2.5 text-xs text-[#1A1A1A]">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#D94E28]" />
+            <p>
+              <strong>Operational Exception Tracking:</strong>{' '}
+              <span className="text-[#57534E]">
+                {liveCount} open workspace blocker(s){simCount > 0 ? `, ${simCount} simulated scenario alert(s)` : ''} tracked across your shipments.
+              </span>
+            </p>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3 border border-[#DDD8D0] bg-white p-4">
@@ -101,8 +102,8 @@ export const AlertsCentrePage: React.FC = () => {
 
       {filtered.length === 0 ? (
         <EmptyState
-          title="No active blockers in this view"
-          description="All matching exceptions have been resolved or filtered out."
+          title="You're all caught up."
+          description="No active blockers or delay exceptions recorded for your shipments."
         />
       ) : (
         <div className="divide-y divide-[#DDD8D0] border border-[#DDD8D0] bg-white">

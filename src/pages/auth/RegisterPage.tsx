@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, Check } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { StakeholderRole } from '../../types';
+import { ShipmentTransportMode, StakeholderRole } from '../../types';
 import { ROLE_DESCRIPTIONS, ROLE_LABELS } from '../../utils/formatters';
 
 const ROLE_OPTIONS: StakeholderRole[] = [
@@ -12,6 +12,10 @@ const ROLE_OPTIONS: StakeholderRole[] = [
   'customs',
   'shipping_liner',
   'warehouse',
+  'airline',
+  'ground_handler',
+  'destination_agent',
+  'importer',
 ];
 
 const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
@@ -21,6 +25,11 @@ const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
   customs: '/dashboard/customs',
   shipping_liner: '/dashboard/liner',
   warehouse: '/dashboard/warehouse',
+  airline: '/dashboard/airline',
+  ground_handler: '/dashboard/ground-handler',
+  destination_agent: '/dashboard/destination',
+  importer: '/dashboard/destination',
+  admin: '/admin/verification',
 };
 
 export const RegisterPage: React.FC = () => {
@@ -35,24 +44,53 @@ export const RegisterPage: React.FC = () => {
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [supportedModes, setSupportedModes] = useState<ShipmentTransportMode[]>([
+    'SEA_FREIGHT',
+    'AIR_FREIGHT',
+  ]);
+  const [vehicleTypes, setVehicleTypes] = useState('20ft Container Trailer, 40ft Container Truck');
+  const [maxCapacityKg, setMaxCapacityKg] = useState('24000');
   const [error, setError] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !company.trim() || !email.trim() || password.length < 6) {
       setError('Complete all required fields (password must be at least 6 characters).');
       return;
     }
-    register({
-      name: name.trim(),
-      email: email.trim(),
-      company: company.trim(),
-      title: title.trim(),
-      phone: phone.trim(),
-      location: location.trim(),
-      role,
-    });
-    navigate(ROLE_DASHBOARD[role]);
+    setError('');
+    setSubmitting(true);
+    try {
+      const assignedRole = await register({
+        name: name.trim(),
+        email: email.trim(),
+        password,
+        company: company.trim(),
+        title: title.trim(),
+        phone: phone.trim(),
+        location: location.trim(),
+        role,
+        supported_modes: role === 'freight_forwarder' ? supportedModes : undefined,
+        available_vehicle_types:
+          role === 'transporter'
+            ? vehicleTypes
+                .split(',')
+                .map((v) => v.trim())
+                .filter(Boolean)
+            : undefined,
+        max_vehicle_capacity_kg:
+          role === 'transporter' && Number(maxCapacityKg) > 0
+            ? Number(maxCapacityKg)
+            : undefined,
+      });
+      navigate(ROLE_DASHBOARD[assignedRole]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Registration failed.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -182,7 +220,7 @@ export const RegisterPage: React.FC = () => {
                   type="text"
                   value={company}
                   onChange={(e) => setCompany(e.target.value)}
-                  placeholder="e.g. Southern Trade Exports Ltd."
+                  placeholder="Your organization name"
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -194,7 +232,7 @@ export const RegisterPage: React.FC = () => {
                   type="text"
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
-                  placeholder="e.g. Kochi, India"
+                  placeholder="e.g. City, Country"
                   className="w-full rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] px-3 py-2 text-sm focus:border-[#1A1A1A] focus:bg-white focus:outline-none"
                 />
               </div>
@@ -240,15 +278,78 @@ export const RegisterPage: React.FC = () => {
               />
             </div>
 
+            {role === 'freight_forwarder' && (
+              <div className="rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] p-3.5 space-y-2">
+                <p className="text-xs font-semibold text-[#1A1A1A]">
+                  Supported Freight Modes *
+                </p>
+                <div className="flex flex-wrap gap-4 text-xs">
+                  {(
+                    [
+                      ['SEA_FREIGHT', 'Sea Freight (Ports & Containers)'],
+                      ['AIR_FREIGHT', 'Air Cargo (Airports & Flights)'],
+                    ] as const
+                  ).map(([modeKey, label]) => {
+                    const checked = supportedModes.includes(modeKey);
+                    return (
+                      <label key={modeKey} className="inline-flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSupportedModes((prev) => Array.from(new Set([...prev, modeKey])));
+                            } else if (supportedModes.length > 1) {
+                              setSupportedModes((prev) => prev.filter((m) => m !== modeKey));
+                            }
+                          }}
+                        />
+                        {label}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {role === 'transporter' && (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] p-3.5">
+                <div>
+                  <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                    Available Vehicle Types
+                  </label>
+                  <input
+                    type="text"
+                    value={vehicleTypes}
+                    onChange={(e) => setVehicleTypes(e.target.value)}
+                    className="w-full rounded-sm border border-[#DDD8D0] bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#1A1A1A] mb-1">
+                    Max Vehicle Payload (kg)
+                  </label>
+                  <input
+                    type="number"
+                    min={500}
+                    value={maxCapacityKg}
+                    onChange={(e) => setMaxCapacityKg(e.target.value)}
+                    className="w-full rounded-sm border border-[#DDD8D0] bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="pt-2 flex items-center justify-between gap-4 border-t border-[#DDD8D0]">
               <span className="text-xs text-[#77736D]">
                 Selected role: <strong className="text-[#1A1A1A]">{ROLE_LABELS[role]}</strong>
               </span>
               <button
                 type="submit"
-                className="inline-flex items-center gap-2 rounded-sm bg-[#D94E28] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#BD411F] active:scale-[0.99] transition-all"
+                disabled={submitting}
+                className="inline-flex items-center gap-2 rounded-sm bg-[#D94E28] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#BD411F] disabled:opacity-60 active:scale-[0.99] transition-all"
               >
-                Create Account
+                {submitting ? 'Creating Account...' : 'Create Account'}
                 <ArrowRight className="h-4 w-4" />
               </button>
             </div>

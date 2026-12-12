@@ -4,6 +4,8 @@ import { Camera, LogOut, Save } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { PageHeader } from '../../components/common/PageHeader';
 import { ConfirmationModal } from '../../components/common/ConfirmationModal';
+import { fetchIntegrationStatusApi } from '../../services/ecosystemApi';
+import { IntegrationStatusResponse } from '../../types';
 import { ROLE_LABELS } from '../../utils/formatters';
 
 export const SettingsPage: React.FC = () => {
@@ -21,6 +23,13 @@ export const SettingsPage: React.FC = () => {
   const [notifications, setNotifications] = useState(user.notifications);
   const [avatarPreview, setAvatarPreview] = useState<string | undefined>(user.avatarUrl);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [integrationHealth, setIntegrationHealth] = useState<IntegrationStatusResponse | null>(null);
+
+  useEffect(() => {
+    fetchIntegrationStatusApi()
+      .then(setIntegrationHealth)
+      .catch(() => setIntegrationHealth(null));
+  }, []);
 
   useEffect(() => {
     setName(user.name);
@@ -315,6 +324,40 @@ export const SettingsPage: React.FC = () => {
           </button>
         </div>
       </form>
+
+      {integrationHealth && (
+        <section className="border border-[#DDD8D0] bg-white p-6 space-y-4">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#77736D]">
+              External &amp; System Connectivity
+            </p>
+            <h2 className="font-serif text-lg font-semibold text-[#1A1A1A]">
+              Platform Integration Readiness
+            </h2>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {integrationHealth.integrations.map((item) => (
+              <div key={item.name} className="rounded-sm border border-[#DDD8D0] bg-[#FAF8F5] p-3.5 text-xs space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#1A1A1A]">{item.name}</span>
+                  <span
+                    className={`rounded-sm px-2 py-0.5 text-[10px] font-medium uppercase ${
+                      item.status === 'connected'
+                        ? 'bg-[#EBF5EF] text-[#28734D]'
+                        : item.status === 'manual_fallback'
+                          ? 'bg-[#FEF9EC] text-[#92400E]'
+                          : 'bg-[#F0EDE7] text-[#57534E]'
+                    }`}
+                  >
+                    {item.status.replace(/_/g, ' ')}
+                  </span>
+                </div>
+                <p className="text-[#4F4B45]">{item.details}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <ConfirmationModal
         open={logoutConfirmOpen}

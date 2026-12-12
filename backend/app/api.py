@@ -20,6 +20,7 @@ from fastapi import (
     FastAPI,
     File,
     Form,
+    HTTPException,
     Query,
     Request,
     Response,

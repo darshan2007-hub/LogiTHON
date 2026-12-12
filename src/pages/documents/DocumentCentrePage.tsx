@@ -268,11 +268,6 @@ export const DocumentCentrePage: React.FC = () => {
                           {doc.name}
                         </Link>
                         <span className="text-xs text-[#77736D]">{doc.type}</span>
-                        {(doc.errors.length > 0 || doc.missingFields.length > 0) && (
-                          <p className="mt-1 text-[11px] text-[#B42318] truncate">
-                            {doc.errors[0] || `Missing: ${doc.missingFields.join(', ')}`}
-                          </p>
-                        )}
                       </td>
                       <td className="px-4 py-3.5 font-mono text-xs font-medium text-[#1A1A1A]">
                         {doc.shipmentRef}

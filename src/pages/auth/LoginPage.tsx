@@ -2,8 +2,6 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, KeyRound, Mail } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { toFrontendRole } from '../../lib/roles';
-import { demoLoginApi, USE_MOCK_DATA } from '../../services/backendApi';
 import { StakeholderRole } from '../../types';
 
 const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
@@ -21,7 +19,7 @@ const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
 };
 
 export const LoginPage: React.FC = () => {
-  const { login, loginWithSession, addToast } = useApp();
+  const { login, addToast } = useApp();
   const navigate = useNavigate();
 
   const [email, setEmail] = useState('');
@@ -31,7 +29,6 @@ export const LoginPage: React.FC = () => {
   const [resetEmail, setResetEmail] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

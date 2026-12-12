@@ -36,6 +36,7 @@ export const RegisterPage: React.FC = () => {
   const { register } = useApp();
   const navigate = useNavigate();
 
+  const [role, setRole] = useState<StakeholderRole>('exporter');
   const [name, setName] = useState('');
   const [title, setTitle] = useState('');
   const [company, setCompany] = useState('');
@@ -119,34 +120,50 @@ export const RegisterPage: React.FC = () => {
         </div>
 
         <form onSubmit={handleSubmit} className="mt-8 grid grid-cols-1 gap-10 lg:grid-cols-12">
-          {/* Left: Fixed Exporter Registration Scope */}
+          {/* Left: Role Selection */}
           <div className="lg:col-span-5 space-y-4">
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#77736D]">
                 Step 1 · Stakeholder Identity
               </p>
               <h1 className="mt-1.5 font-serif text-2xl font-semibold text-[#1A1A1A]">
-                Exporter Organization Onboarding
+                Select your operational role
               </h1>
               <p className="mt-1 text-xs leading-relaxed text-[#77736D]">
-                Self-service registration creates an Exporter workspace. Partner accounts are provisioned and verified by the platform.
+                Your workspace navigation, document checklist, and dashboard priorities adapt to your role.
               </p>
             </div>
 
             <div className="space-y-2.5">
-              <div className="w-full border border-[#D94E28] bg-white p-4 text-left">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-sm text-[#1A1A1A]">
-                    {ROLE_LABELS.exporter}
-                  </span>
-                  <span className="flex h-5 w-5 items-center justify-center bg-[#D94E28] text-white">
-                    <Check className="h-3 w-3" />
-                  </span>
-                </div>
-                <p className="mt-1 text-xs leading-relaxed text-[#77736D]">
-                  {ROLE_DESCRIPTIONS.exporter}
-                </p>
-              </div>
+              {ROLE_OPTIONS.map((r) => {
+                const selected = role === r;
+                return (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setRole(r)}
+                    className={`w-full border p-4 text-left transition-colors ${
+                      selected
+                        ? 'border-[#D94E28] bg-white'
+                        : 'border-[#DDD8D0] bg-[#F0EDE7]/60 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-sm text-[#1A1A1A]">
+                        {ROLE_LABELS[r]}
+                      </span>
+                      {selected && (
+                        <span className="flex h-5 w-5 items-center justify-center bg-[#D94E28] text-white">
+                          <Check className="h-3 w-3" />
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-[#77736D]">
+                      {ROLE_DESCRIPTIONS[r]}
+                    </p>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -157,7 +174,7 @@ export const RegisterPage: React.FC = () => {
                 Step 2 · User & Company Details
               </p>
               <h2 className="mt-1 font-serif text-xl font-semibold text-[#1A1A1A]">
-                Create {ROLE_LABELS.exporter} Workspace
+                Create {ROLE_LABELS[role]} Workspace
               </h2>
             </div>
 
@@ -325,7 +342,7 @@ export const RegisterPage: React.FC = () => {
 
             <div className="pt-2 flex items-center justify-between gap-4 border-t border-[#DDD8D0]">
               <span className="text-xs text-[#77736D]">
-                Selected role: <strong className="text-[#1A1A1A]">{ROLE_LABELS.exporter}</strong>
+                Selected role: <strong className="text-[#1A1A1A]">{ROLE_LABELS[role]}</strong>
               </span>
               <button
                 type="submit"

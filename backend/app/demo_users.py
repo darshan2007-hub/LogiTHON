@@ -183,6 +183,38 @@ SEEDED_DEMO_USER_SPECS: List[Tuple[str, str, str, str, StakeholderRole, str]] = 
         StakeholderRole.WAREHOUSE,
         "RM",
     ),
+    (
+        "USR-AIR-1",
+        "demo@airline.com",
+        "Ananya Krishnan",
+        "IndoSky Air Cargo Operations",
+        StakeholderRole.AIRLINE,
+        "AK",
+    ),
+    (
+        "USR-GHA-1",
+        "demo@groundhandler.com",
+        "Prakash Nair",
+        "Chennai Air Cargo Terminal GHA",
+        StakeholderRole.GROUND_HANDLER,
+        "PN",
+    ),
+    (
+        "USR-DA-1",
+        "demo@destagent.com",
+        "Stefan Becker",
+        "Frankfurt Air & Port Destination Agent",
+        StakeholderRole.DESTINATION_AGENT,
+        "SB",
+    ),
+    (
+        "USR-ADM-1",
+        "demo@admin.com",
+        "Platform Administrator",
+        "LogiConnect Operations Desk",
+        StakeholderRole.ADMIN,
+        "AD",
+    ),
 ]
 
 

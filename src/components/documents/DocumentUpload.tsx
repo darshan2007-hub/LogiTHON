@@ -58,11 +58,6 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const formatFileSize = (bytes: number): string => {
-    const kb = Math.max(1, Math.round(bytes / 1024));
-    return kb > 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`;
-  };
-
   const handleFilePick = (file?: File) => {
     setUploadError(null);
     if (!file) return;
@@ -194,7 +189,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         <input
           ref={inputRef}
           type="file"
-          accept=".pdf,.png,.jpg,.jpeg,.txt,.xlsx,.docx"
+          accept=".pdf,.png,.jpg,.jpeg,.csv,.xlsx,.doc,.docx"
           className="hidden"
           onChange={(e) => handleFilePick(e.target.files?.[0])}
         />
@@ -202,7 +197,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           <div className="flex items-center gap-2.5 text-sm text-[#1A1A1A]">
             <FileText className="h-5 w-5 text-[#D94E28]" />
             <span className="font-medium">{selectedFile.name}</span>
-            <span className="text-xs text-[#77736D]">({formatFileSize(selectedFile.size)})</span>
+            <span className="text-xs text-[#77736D]">({selectedFile.size})</span>
           </div>
         ) : (
           <>

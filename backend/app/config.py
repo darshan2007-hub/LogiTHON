@@ -15,6 +15,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
+BACKEND_ROOT = BACKEND_DIR
 DEFAULT_ENV_FILE = BACKEND_DIR / ".env"
 
 _PG_FULL_URL_RE = re.compile(
@@ -157,3 +158,16 @@ def create_postgres_engine(database_url: str, *, logger: Optional[logging.Logger
         if logger is not None:
             logger.error("Database engine creation failed for %s: %s", redact_database_url(normalized), safe_msg)
         raise RuntimeError(f"Failed to initialize PostgreSQL engine: {safe_msg}") from None
+
+
+create_configured_engine = create_postgres_engine
+
+
+def load_database_settings() -> AppSettings:
+    """Return uncached AppSettings instance for database config tests and CLI."""
+    return AppSettings()
+
+
+def redact_database_secrets(text: Any, database_url: Optional[str] = None) -> str:
+    """Redact credentials and raw passwords from arbitrary error text or exceptions."""
+    return sanitize_db_error(text if isinstance(text, Exception) else Exception(str(text)), database_url)

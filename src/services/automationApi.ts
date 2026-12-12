@@ -1,5 +1,15 @@
 import { StakeholderRole } from '../types';
-import { buildAuthHeaders } from './backendApi';
+
+function toBackendRole(role: StakeholderRole): string {
+  switch (role) {
+    case 'customs':
+      return 'customs_broker';
+    case 'shipping_liner':
+      return 'shipping_line';
+    default:
+      return role;
+  }
+}
 
 export interface AutomationConfigStatus {
   enabled: boolean;
@@ -89,9 +99,11 @@ export interface N8nExecutionRecord {
 }
 
 function buildHeaders(actorId: string, role: StakeholderRole): Record<string, string> {
-  return buildAuthHeaders(actorId, role, {
+  return {
     'Content-Type': 'application/json',
-  });
+    'X-Dev-Actor': actorId,
+    'X-Dev-Role': toBackendRole(role),
+  };
 }
 
 export async function getAutomationConfig(

@@ -1,19 +1,12 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import {
   analyzeBackendBlockers,
-  BackendDocumentResponse,
   checkBackendHealth,
   ensureBackendShipmentSeeded,
   generateBackendPlan,
-  registerApiToastHandler,
-  registerBackendOfflineListener,
-  reviewBackendDocumentApi,
   runBackendCoordinationCycle,
   uploadAndProcessBackendDocument,
-  uploadCorrectedDocumentVersionApi,
-  USE_MOCK_DATA,
 } from '../services/backendApi';
-import { toFrontendRole } from '../lib/roles';
 import { triggerDocumentAutomation } from '../services/automationApi';
 import {
   createEcosystemShipmentApi,
@@ -255,8 +248,6 @@ interface AppContextValue {
   updateBillOfLadingStatus: (blId: string, status: BillOfLadingStatus) => void;
 
   backendStatus: { connected: boolean; backend?: string; version?: string };
-  backendOffline: boolean;
-  backendOfflineReason: string | null;
   coordinationPhase: string | null;
   syncShipmentWithAgents: (shipmentId: string) => Promise<void>;
   ecosystemOverview: EcosystemOverviewResponse | null;
@@ -299,13 +290,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     backend?: string;
     version?: string;
   }>({ connected: false });
-  const [backendOffline, setBackendOffline] = useState<boolean>(false);
-  const [backendOfflineReason, setBackendOfflineReason] = useState<string | null>(null);
   const [coordinationPhase, setCoordinationPhase] = useState<string | null>(null);
   const [ecosystemOverview, setEcosystemOverview] = useState<EcosystemOverviewResponse | null>(null);
 
   const refreshEcosystem = useCallback(async () => {
-    if (USE_MOCK_DATA) return;
     try {
       const overview = await fetchEcosystemOverview(user.id, user.role);
       setEcosystemOverview(overview);
@@ -648,17 +636,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [isAuthenticated, refreshEcosystem]);
 
   useEffect(() => {
-    registerBackendOfflineListener((offline, reason) => {
-      setBackendOffline(offline);
-      setBackendOfflineReason(offline ? (reason ?? null) : null);
-      if (offline) {
-        setBackendStatus((prev) => ({ ...prev, connected: false }));
-      }
-    });
-    return () => registerBackendOfflineListener(null);
-  }, []);
-
-  useEffect(() => {
     let active = true;
     checkBackendHealth().then((health) => {
       if (!active || !health) return;
@@ -667,7 +644,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         backend: health.data_backend,
         version: health.version,
       });
-      setBackendOffline(false);
     });
     return () => {
       active = false;
@@ -681,11 +657,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
   }, []);
-
-  useEffect(() => {
-    registerApiToastHandler(addToast);
-    return () => registerApiToastHandler(null);
-  }, [addToast]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -1000,13 +971,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .then(() => refreshEcosystem())
         .catch(() => {});
 
-        generateBackendPlan(newShipment, user.id, user.role)
-          .then((plan) => {
+      if (backendStatus.connected) {
+        generateBackendPlan(newShipment, user.id, user.role).then((plan) => {
+          if (plan) {
             setAiPlans((prev) => ({ ...prev, [newShipment.id]: plan }));
-          })
-          .catch(() => {
-            // Error toast and offline banner already surfaced by apiRequest
-          });
+          }
+        });
       }
 
       return newShipment;
@@ -1160,67 +1130,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [shipments, pushActivity, addToast]
   );
 
-  const applyBackendDocResult = useCallback(
-    (doc: DocumentItem, res: BackendDocumentResponse): DocumentItem => {
-      const backendMissing = res.validation?.missing_fields ?? [];
-      const backendIssues = [
-        ...(res.validation?.issues ?? []).map((i) => i.message),
-        ...(res.validation?.mismatches ?? []),
-        ...(res.metadata.last_error ? [res.metadata.last_error] : []),
-      ];
-      const passed =
-        res.metadata.validation_status.toLowerCase() === 'passed' &&
-        backendMissing.length === 0 &&
-        backendIssues.length === 0;
-      const procLower = res.metadata.processing_status.toLowerCase();
-      const reviewStatus: DocumentStatus =
-        procLower === 'quarantined' || procLower === 'processing_failed'
-          ? 'Rejected'
-          : passed
-            ? 'Validated'
-            : 'Needs Review';
-
-      const backendFields = res.extraction?.fields
-        ? Object.entries(res.extraction.fields).map(([key, item]) => {
-            const valStr =
-              item.value === null || item.value === undefined
-                ? ''
-                : Array.isArray(item.value)
-                  ? item.value.join(', ')
-                  : String(item.value);
-            return {
-              key,
-              label: key
-                .replace(/_/g, ' ')
-                .replace(/\b\w/g, (c) => c.toUpperCase()),
-              value: valStr,
-              confidence: Math.round((item.confidence ?? 0) * 100),
-              status: !valStr
-                ? ('missing' as const)
-                : item.review_required
-                  ? ('warning' as const)
-                  : ('matched' as const),
-            };
-          })
-        : doc.extractedFields;
-
-      return {
-        ...doc,
-        backendDocumentId: res.metadata.document_id,
-        version: res.metadata.version ?? doc.version ?? 1,
-        versionGroupId: res.metadata.version_group_id ?? res.metadata.document_id,
-        previousVersionId: res.metadata.previous_version_id ?? doc.previousVersionId,
-        processingStatus: passed ? 'Completed' : 'Flagged',
-        validationStatus: passed ? 'Passed' : 'Issues Found',
-        reviewStatus,
-        missingFields: backendMissing,
-        errors: backendIssues,
-        extractedFields: backendFields,
-      };
-    },
-    []
-  );
-
   const uploadDocument = useCallback(
     async (payload: {
       shipmentId: string;
@@ -1281,7 +1190,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         uploadDate: date,
         uploadedBy: user.name,
         uploadedByRole: user.role,
-        version: 1,
         processingStatus: 'Queued',
         validationStatus: 'Pending',
         reviewStatus: 'Uploaded',
@@ -1311,46 +1219,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       addToast({
         title: 'Document uploaded',
-        description: `${payload.fileName} is queued for processing.`,
-        variant: 'info',
+        description: `${payload.fileName} is queued for extraction.`,
+        variant: 'success',
       });
 
-      if (!USE_MOCK_DATA && shp) {
+      if (backendStatus.connected && shp) {
         ensureBackendShipmentSeeded(shp, user.id, user.role)
-          .then(() =>
-            uploadAndProcessBackendDocument(
+          .then((ok) => {
+            if (!ok) return null;
+            return uploadAndProcessBackendDocument(
               shp.reference,
-              payload.file,
+              payload.name,
+              payload.type,
+              payload.fileName,
               user.id,
               user.role
-            )
-          )
-          .then((res) => {
-            const updated = applyBackendDocResult(newDoc, res);
-            setDocuments((prev) =>
-              prev.map((d) => (d.id === newDoc.id ? updated : d))
             );
-            const issueCount = updated.errors.length + updated.missingFields.length;
-            addToast({
-              title:
-                updated.validationStatus === 'Passed'
-                  ? `Validation passed: ${payload.fileName}`
-                  : `Validation flagged ${issueCount} issue(s): ${payload.fileName}`,
-              description:
-                issueCount > 0
-                  ? [...updated.errors, ...updated.missingFields].slice(0, 2).join(' · ')
-                  : 'Document processed and validated cleanly.',
-              variant: updated.validationStatus === 'Passed' ? 'success' : 'warning',
-            });
+          })
+          .then((res) => {
+            if (!res) return;
+            const backendMissing = res.validation?.missing_fields ?? [];
+            const backendIssues = (res.validation?.issues ?? []).map((i) => i.message);
+            const passed =
+              res.metadata.validation_status.toLowerCase() === 'passed' ||
+              (backendMissing.length === 0 && backendIssues.length === 0);
+            setDocuments((prev) =>
+              prev.map((d) =>
+                d.id === newDoc.id
+                  ? {
+                      ...d,
+                      processingStatus: passed ? 'Completed' : 'Flagged',
+                      validationStatus: passed ? 'Passed' : 'Issues Found',
+                      reviewStatus: passed ? 'Validated' : 'Needs Review',
+                      missingFields: backendMissing,
+                      errors: backendIssues,
+                    }
+                  : d
+              )
+            );
             triggerDocumentAutomation(
               res.metadata.document_id,
               ['in_app'],
               user.id,
               user.role
             );
-          })
-          .catch(() => {
-            // Error toast and offline banner already surfaced by apiRequest
           });
       }
 
@@ -1396,7 +1308,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateDocumentFields = useCallback(
     (docId: string, fields: DocumentItem['extractedFields'], reviewerNotes?: string) => {
-      const targetDoc = documents.find((d) => d.id === docId);
       const missing = fields.filter((f) => !f.value.trim()).map((f) => f.label);
       setDocuments((prev) =>
         prev.map((doc) =>
@@ -1417,38 +1328,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : doc
         )
       );
-
-      if (!USE_MOCK_DATA && targetDoc?.backendDocumentId) {
-        const decisions = fields
-          .filter((f) => f.value.trim())
-          .map((f) => ({
-            field_name: f.key,
-            action: 'corrected' as const,
-            corrected_value: f.value,
-          }));
-        if (decisions.length > 0) {
-          void reviewBackendDocumentApi(
-            targetDoc.backendDocumentId,
-            {
-              decisions,
-              review_note: reviewerNotes,
-            },
-            user.id,
-            user.role
-          )
-            .then((res) => {
-              setDocuments((prev) =>
-                prev.map((d) => (d.id === docId ? applyBackendDocResult(d, res) : d))
-              );
-            })
-            .catch(() => {
-              // Error toast surfaced by apiRequest
-            });
-        }
-      }
-
       addToast({
-        title: 'Document details updated',
+        title: 'Extracted fields updated',
         description:
           missing.length === 0
             ? 'All required fields populated and validated.'
@@ -1456,7 +1337,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         variant: missing.length === 0 ? 'success' : 'warning',
       });
     },
-    [documents, user.id, user.role, applyBackendDocResult, addToast]
+    [addToast]
   );
 
   const updateDocumentStatus = useCallback(
@@ -1687,28 +1568,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         variant: 'success',
       });
 
-      if (!USE_MOCK_DATA) {
-        generateBackendPlan(shp, user.id, user.role)
-          .then((backendPlan) => {
-            setAiPlans((prev) => {
-              const existing = prev[shipmentId];
-              return {
-                ...prev,
-                [shipmentId]: {
-                  ...backendPlan,
-                  ports: backendPlan.ports.length > 0 ? backendPlan.ports : (existing?.ports ?? []),
-                  routes: backendPlan.routes.length > 0 ? backendPlan.routes : (existing?.routes ?? []),
-                  partners:
-                    backendPlan.partners.length > 0
-                      ? backendPlan.partners
-                      : (existing?.partners ?? []),
-                },
-              };
-            });
-          })
-          .catch(() => {
-            // Error toast and offline banner already surfaced by apiRequest
+      if (backendStatus.connected) {
+        generateBackendPlan(shp, user.id, user.role).then((backendPlan) => {
+          if (!backendPlan) return;
+          setAiPlans((prev) => {
+            const existing = prev[shipmentId];
+            return {
+              ...prev,
+              [shipmentId]: {
+                ...backendPlan,
+                ports: backendPlan.ports.length > 0 ? backendPlan.ports : (existing?.ports ?? []),
+                routes: backendPlan.routes.length > 0 ? backendPlan.routes : (existing?.routes ?? []),
+                partners:
+                  backendPlan.partners.length > 0
+                    ? backendPlan.partners
+                    : (existing?.partners ?? []),
+              },
+            };
           });
+        });
       }
     },
     [shipments, user.id, user.role, pushActivity, addToast, backendStatus.connected]
@@ -1719,64 +1597,71 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const shp = shipments.find((s) => s.id === shipmentId);
       if (!shp) return;
 
-      if (USE_MOCK_DATA) {
+      if (!backendStatus.connected) {
         addToast({
-          title: 'Mock mode enabled',
-          description: 'VITE_USE_MOCK=true is active; skipping live 5-agent backend sync.',
-          variant: 'info',
+          title: '5-Agent backend offline',
+          description: 'Running in local demo state. Start the Python FastAPI server on port 8000 for live agent coordination.',
+          variant: 'warning',
         });
         return;
       }
 
       setCoordinationPhase(`Seeding ${shp.reference}...`);
-      try {
-        await ensureBackendShipmentSeeded(shp, user.id, user.role);
-        setCoordinationPhase('Running Blocker & Coordinator Agents...');
-        const [backendBlockers, coordResult] = await Promise.all([
-          analyzeBackendBlockers(shp.reference, shp.id, user.id, user.role),
-          runBackendCoordinationCycle(shp.reference, user.id, user.role),
-        ]);
-
-        if (backendBlockers.length > 0) {
-          setAlerts((prev) => {
-            const existingIds = new Set(prev.map((a) => a.id));
-            const fresh = backendBlockers.filter((b) => !existingIds.has(b.id));
-            return [...fresh, ...prev];
-          });
-        }
-
-        if (coordResult.updates.length > 0) {
-          setActivities((prev) => {
-            const existingIds = new Set(prev.map((a) => a.id));
-            const fresh: ActivityEvent[] = coordResult.updates
-              .filter((u) => !existingIds.has(u.update_id))
-              .map((u) => ({
-                id: u.update_id,
-                shipmentId: shp.id,
-                shipmentRef: shp.reference,
-                type: 'planning_generated',
-                title: u.title,
-                description: u.message,
-                date: u.created_at.slice(0, 10),
-                time: u.created_at.slice(11, 16),
-                actorName: 'Coordinator & Update Agents',
-                actorRole: 'ai_planner',
-                actorCompany: 'LogiConnect Multi-Agent Bus',
-              }));
-            return [...fresh, ...prev];
-          });
-        }
-
-        addToast({
-          title: `5-Agent Coordination Completed`,
-          description: `${coordResult.cycle.rounds_executed} round(s), ${backendBlockers.length} blocker(s) checked, ${coordResult.updates.length} update(s).`,
-          variant: 'success',
-        });
-      } catch {
-        // Error toast and offline banner already surfaced by apiRequest
-      } finally {
+      const seeded = await ensureBackendShipmentSeeded(shp, user.id, user.role);
+      if (!seeded) {
         setCoordinationPhase(null);
+        addToast({
+          title: 'Agent sync skipped',
+          description: `Unable to initialize ${shp.reference} in backend.`,
+          variant: 'warning',
+        });
+        return;
       }
+
+      setCoordinationPhase('Running Blocker & Coordinator Agents...');
+      const [backendBlockers, coordResult] = await Promise.all([
+        analyzeBackendBlockers(shp.reference, shp.id, user.id, user.role),
+        runBackendCoordinationCycle(shp.reference, user.id, user.role),
+      ]);
+
+      if (backendBlockers && backendBlockers.length > 0) {
+        setAlerts((prev) => {
+          const existingIds = new Set(prev.map((a) => a.id));
+          const fresh = backendBlockers.filter((b) => !existingIds.has(b.id));
+          return [...fresh, ...prev];
+        });
+      }
+
+      if (coordResult && coordResult.updates.length > 0) {
+        setActivities((prev) => {
+          const existingIds = new Set(prev.map((a) => a.id));
+          const fresh: ActivityEvent[] = coordResult.updates
+            .filter((u) => !existingIds.has(u.update_id))
+            .map((u) => ({
+              id: u.update_id,
+              shipmentId: shp.id,
+              shipmentRef: shp.reference,
+              type: 'planning_generated',
+              title: u.title,
+              description: u.message,
+              date: u.created_at.slice(0, 10),
+              time: u.created_at.slice(11, 16),
+              actorName: 'Coordinator & Update Agents',
+              actorRole: 'ai_planner',
+              actorCompany: 'LogiConnect Multi-Agent Bus',
+            }));
+          return [...fresh, ...prev];
+        });
+      }
+
+      setCoordinationPhase(null);
+      addToast({
+        title: `5-Agent Coordination Completed`,
+        description: coordResult
+          ? `${coordResult.cycle.rounds_executed} round(s), ${backendBlockers?.length ?? 0} blocker(s) checked, ${coordResult.updates.length} update(s).`
+          : `Blocker scan finished (${backendBlockers?.length ?? 0} blockers found).`,
+        variant: 'success',
+      });
     },
     [shipments, backendStatus.connected, user.id, user.role, addToast]
   );
@@ -2195,7 +2080,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isAuthenticated,
         user,
         login,
-        loginWithSession,
         register,
         logout,
         switchRole,
@@ -2210,7 +2094,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         documents,
         checklists,
         uploadDocument,
-        uploadCorrectedDocumentVersion,
         processDocument,
         updateDocumentFields,
         updateDocumentStatus,
@@ -2246,8 +2129,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         billOfLadings,
         updateBillOfLadingStatus,
         backendStatus,
-        backendOffline,
-        backendOfflineReason,
         coordinationPhase,
         syncShipmentWithAgents,
         ecosystemOverview,

@@ -2,32 +2,12 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, Check } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { StakeholderRole } from '../../types';
 import { ROLE_DESCRIPTIONS, ROLE_LABELS } from '../../utils/formatters';
-
-const ROLE_OPTIONS: StakeholderRole[] = [
-  'exporter',
-  'freight_forwarder',
-  'transporter',
-  'customs',
-  'shipping_liner',
-  'warehouse',
-];
-
-const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
-  exporter: '/dashboard/exporter',
-  freight_forwarder: '/dashboard/forwarder',
-  transporter: '/dashboard/transporter',
-  customs: '/dashboard/customs',
-  shipping_liner: '/dashboard/liner',
-  warehouse: '/dashboard/warehouse',
-};
 
 export const RegisterPage: React.FC = () => {
   const { register } = useApp();
   const navigate = useNavigate();
 
-  const [role, setRole] = useState<StakeholderRole>('exporter');
   const [name, setName] = useState('');
   const [title, setTitle] = useState('');
   const [company, setCompany] = useState('');
@@ -50,9 +30,8 @@ export const RegisterPage: React.FC = () => {
       title: title.trim(),
       phone: phone.trim(),
       location: location.trim(),
-      role,
     });
-    navigate(ROLE_DASHBOARD[role]);
+    navigate('/dashboard/exporter');
   };
 
   return (
@@ -82,50 +61,34 @@ export const RegisterPage: React.FC = () => {
         </div>
 
         <form onSubmit={handleSubmit} className="mt-8 grid grid-cols-1 gap-10 lg:grid-cols-12">
-          {/* Left: Role Selection */}
+          {/* Left: Fixed Exporter Registration Scope */}
           <div className="lg:col-span-5 space-y-4">
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#77736D]">
                 Step 1 · Stakeholder Identity
               </p>
               <h1 className="mt-1.5 font-serif text-2xl font-semibold text-[#1A1A1A]">
-                Select your operational role
+                Exporter Organization Onboarding
               </h1>
               <p className="mt-1 text-xs leading-relaxed text-[#77736D]">
-                Your workspace navigation, document checklist, and dashboard priorities adapt to your role.
+                Self-service registration creates an Exporter workspace. Partner accounts are provisioned and verified by the platform.
               </p>
             </div>
 
             <div className="space-y-2.5">
-              {ROLE_OPTIONS.map((r) => {
-                const selected = role === r;
-                return (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => setRole(r)}
-                    className={`w-full border p-4 text-left transition-colors ${
-                      selected
-                        ? 'border-[#D94E28] bg-white'
-                        : 'border-[#DDD8D0] bg-[#F0EDE7]/60 hover:bg-white'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-sm text-[#1A1A1A]">
-                        {ROLE_LABELS[r]}
-                      </span>
-                      {selected && (
-                        <span className="flex h-5 w-5 items-center justify-center bg-[#D94E28] text-white">
-                          <Check className="h-3 w-3" />
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[#77736D]">
-                      {ROLE_DESCRIPTIONS[r]}
-                    </p>
-                  </button>
-                );
-              })}
+              <div className="w-full border border-[#D94E28] bg-white p-4 text-left">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-sm text-[#1A1A1A]">
+                    {ROLE_LABELS.exporter}
+                  </span>
+                  <span className="flex h-5 w-5 items-center justify-center bg-[#D94E28] text-white">
+                    <Check className="h-3 w-3" />
+                  </span>
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-[#77736D]">
+                  {ROLE_DESCRIPTIONS.exporter}
+                </p>
+              </div>
             </div>
           </div>
 
@@ -136,7 +99,7 @@ export const RegisterPage: React.FC = () => {
                 Step 2 · User & Company Details
               </p>
               <h2 className="mt-1 font-serif text-xl font-semibold text-[#1A1A1A]">
-                Create {ROLE_LABELS[role]} Workspace
+                Create {ROLE_LABELS.exporter} Workspace
               </h2>
             </div>
 
@@ -242,7 +205,7 @@ export const RegisterPage: React.FC = () => {
 
             <div className="pt-2 flex items-center justify-between gap-4 border-t border-[#DDD8D0]">
               <span className="text-xs text-[#77736D]">
-                Selected role: <strong className="text-[#1A1A1A]">{ROLE_LABELS[role]}</strong>
+                Selected role: <strong className="text-[#1A1A1A]">{ROLE_LABELS.exporter}</strong>
               </span>
               <button
                 type="submit"

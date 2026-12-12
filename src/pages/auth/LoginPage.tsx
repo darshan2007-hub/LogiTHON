@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, KeyRound, Mail } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { toFrontendRole } from '../../lib/roles';
+import { demoLoginApi, USE_MOCK_DATA } from '../../services/backendApi';
 import { StakeholderRole } from '../../types';
 
 const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
@@ -14,37 +16,67 @@ const ROLE_DASHBOARD: Record<StakeholderRole, string> = {
 };
 
 export const LoginPage: React.FC = () => {
-  const { login, addToast } = useApp();
+  const { login, loginWithSession, addToast } = useApp();
   const navigate = useNavigate();
 
-  const [email, setEmail] = useState('ananya@kaverispices.in');
-  const [password, setPassword] = useState('••••••••••••');
+  const [email, setEmail] = useState('demo@exporter.com');
+  const [password, setPassword] = useState('demo1234');
   const [rememberMe, setRememberMe] = useState(true);
   const [forgotOpen, setForgotOpen] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email.trim() || !password.trim()) {
       setError('Enter both your work email and password to continue.');
       return;
     }
     setError('');
-    login(email, undefined, rememberMe);
-    const inferredRole: StakeholderRole = email.includes('freight') || email.includes('nordic')
-      ? 'freight_forwarder'
-      : email.includes('customs') || email.includes('portclear')
-        ? 'customs'
-        : email.includes('liner') || email.includes('pacific')
-          ? 'shipping_liner'
-          : 'exporter';
-    navigate(ROLE_DASHBOARD[inferredRole]);
+    if (USE_MOCK_DATA) {
+      login(email, undefined, rememberMe);
+      const inferredRole: StakeholderRole = email.includes('freight') || email.includes('nordic')
+        ? 'freight_forwarder'
+        : email.includes('customs') || email.includes('portclear')
+          ? 'customs'
+          : email.includes('liner') || email.includes('pacific')
+            ? 'shipping_liner'
+            : 'exporter';
+      navigate(ROLE_DASHBOARD[inferredRole]);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const session = await demoLoginApi(email.trim(), password);
+      loginWithSession(session);
+      const role = toFrontendRole(session.role);
+      navigate(ROLE_DASHBOARD[role]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleDemoLogin = (role: StakeholderRole, demoEmail: string) => {
-    login(demoEmail, role, true);
-    navigate(ROLE_DASHBOARD[role]);
+  const handleDemoLogin = async (role: StakeholderRole, demoEmail: string) => {
+    if (USE_MOCK_DATA) {
+      login(demoEmail, role, true);
+      navigate(ROLE_DASHBOARD[role]);
+      return;
+    }
+    setError('');
+    setSubmitting(true);
+    try {
+      const session = await demoLoginApi(demoEmail, 'demo1234');
+      loginWithSession(session);
+      navigate(ROLE_DASHBOARD[toFrontendRole(session.role)]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleResetPassword = (e: React.FormEvent) => {
@@ -183,9 +215,10 @@ export const LoginPage: React.FC = () => {
 
               <button
                 type="submit"
-                className="mt-2 flex w-full items-center justify-center gap-2 rounded-sm bg-[#D94E28] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#BD411F] active:scale-[0.99] transition-all"
+                disabled={submitting}
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-sm bg-[#D94E28] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#BD411F] disabled:opacity-60 active:scale-[0.99] transition-all"
               >
-                Sign In to Workspace
+                {submitting ? 'Signing In...' : 'Sign In to Workspace'}
                 <ArrowRight className="h-4 w-4" />
               </button>
             </form>

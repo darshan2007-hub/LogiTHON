@@ -41,6 +41,8 @@ import { AnalyticsDashboardPage } from '../pages/analytics/AnalyticsDashboardPag
 import { SettingsPage } from '../pages/settings/SettingsPage';
 import { StakeholderRole } from '../types';
 import { StakeholderId } from '../data/shipmentData';
+import { stakeholderIdToFrontendRole, toFrontendRole } from '../lib/roles';
+import { DemoLoginResponse } from '../services/backendApi';
 
 gsap.registerPlugin(ScrollTrigger);
 
@@ -51,15 +53,6 @@ const ROLE_DASHBOARD_PATHS: Record<StakeholderRole, string> = {
   customs: '/dashboard/customs',
   shipping_liner: '/dashboard/liner',
   warehouse: '/dashboard/warehouse',
-};
-
-const STAKEHOLDER_MAP: Record<StakeholderId, StakeholderRole> = {
-  exporter: 'exporter',
-  forwarder: 'freight_forwarder',
-  transporter: 'transporter',
-  customs: 'customs',
-  shipping_line: 'shipping_liner',
-  warehouse: 'warehouse',
 };
 
 const IntroJourneyRoute: React.FC = () => {
@@ -119,15 +112,25 @@ const IntroJourneyRoute: React.FC = () => {
 };
 
 const LoginRoute: React.FC = () => {
-  const { isAuthenticated, user, login } = useApp();
+  const { isAuthenticated, user, login, loginWithSession } = useApp();
   const navigate = useNavigate();
 
   if (isAuthenticated) {
     return <Navigate to={ROLE_DASHBOARD_PATHS[user.role]} replace />;
   }
 
-  const handleLoginSuccess = (roleId: StakeholderId, email: string) => {
-    const mappedRole = STAKEHOLDER_MAP[roleId];
+  const handleLoginSuccess = (
+    roleId: StakeholderId,
+    email: string,
+    session?: DemoLoginResponse
+  ) => {
+    if (session) {
+      loginWithSession(session);
+      const mappedRole = toFrontendRole(session.role);
+      navigate(ROLE_DASHBOARD_PATHS[mappedRole], { replace: true });
+      return;
+    }
+    const mappedRole = stakeholderIdToFrontendRole(roleId);
     login(email, mappedRole);
     navigate(ROLE_DASHBOARD_PATHS[mappedRole], { replace: true });
   };

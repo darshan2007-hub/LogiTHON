@@ -2156,6 +2156,56 @@ class LogisticsDataLoader:
                 f"Failed to retrieve storage key for '{document_id}': {exc}"
             ) from exc
 
+    def delete_document(self, document_id: str) -> None:
+        """Delete document metadata and associated extraction/validation/review records."""
+        if self.backend == "json":
+            with self._json_lock:
+                if document_id not in self._documents_store:
+                    raise RecordNotFoundError(f"Document not found: {document_id}")
+                self._documents_store.pop(document_id, None)
+                self._document_storage_links_store.pop(document_id, None)
+                self._document_extractions_store.pop(document_id, None)
+                self._document_validations_store.pop(document_id, None)
+                self._document_reviews_store.pop(document_id, None)
+                self._write_state_map("documents", self._documents_store)
+                self._write_state_map(
+                    "document_storage_links", self._document_storage_links_store
+                )
+                self._write_state_map(
+                    "document_extractions", self._document_extractions_store
+                )
+                self._write_state_map(
+                    "document_validations", self._document_validations_store
+                )
+                self._write_state_map("document_reviews", self._document_reviews_store)
+                return
+
+        assert self._session_factory is not None
+        try:
+            with self._session_factory() as session:
+                row = session.get(DocumentMetadataORM, document_id)
+                if row is None:
+                    raise RecordNotFoundError(f"Document not found: {document_id}")
+                for orm_cls in (
+                    DocumentReviewORM,
+                    DocumentValidationORM,
+                    DocumentExtractionORM,
+                ):
+                    if orm_cls is DocumentReviewORM:
+                        session.query(orm_cls).filter(
+                            orm_cls.document_id == document_id
+                        ).delete()
+                    else:
+                        child = session.get(orm_cls, document_id)
+                        if child is not None:
+                            session.delete(child)
+                session.delete(row)
+                session.commit()
+        except RecordNotFoundError:
+            raise
+        except SQLAlchemyError as exc:
+            raise DataLoaderError(f"Failed to delete document '{document_id}': {exc}") from exc
+
     def list_documents(self, shipment_id: str) -> List[DocumentMetadata]:
         """List all DocumentMetadata records belonging to a shipment."""
         if self.backend == "json":

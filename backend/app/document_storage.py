@@ -15,7 +15,8 @@ import zipfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, FrozenSet, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
+from urllib.parse import quote
 
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
@@ -213,6 +214,218 @@ class LocalFilesystemDocumentStorage(DocumentStorageBackend):
         target = self._safe_resolve(storage_key)
         if target.exists():
             target.unlink()
+
+
+class S3DocumentStorage(DocumentStorageBackend):
+    """AWS S3 binary storage using IAM roles / standard AWS credential provider chain."""
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        region: Optional[str] = None,
+        sse_mode: str = "AES256",
+        presign_upload_ttl_seconds: int = 300,
+        presign_download_ttl_seconds: int = 120,
+        client: Optional[Any] = None,
+    ) -> None:
+        clean_bucket = bucket.strip()
+        if not clean_bucket:
+            raise StorageAccessError("AWS_S3_BUCKET must be configured for S3 document storage.")
+        self.bucket = clean_bucket
+        self.region = (region or os.getenv("AWS_REGION", "ap-south-1")).strip() or "ap-south-1"
+        self.sse_mode = (sse_mode or "AES256").strip()
+        self.presign_upload_ttl_seconds = max(30, min(int(presign_upload_ttl_seconds), 3600))
+        self.presign_download_ttl_seconds = max(30, min(int(presign_download_ttl_seconds), 3600))
+
+        if client is not None:
+            self._client = client
+        else:
+            import boto3
+            from botocore.config import Config
+
+            self._client = boto3.client(
+                "s3",
+                region_name=self.region,
+                config=Config(signature_version="s3v4"),
+            )
+
+    @classmethod
+    def from_env(cls, client: Optional[Any] = None) -> "S3DocumentStorage":
+        bucket = os.getenv("AWS_S3_BUCKET", "").strip()
+        region = os.getenv("AWS_REGION", "ap-south-1").strip()
+        sse = os.getenv("AWS_S3_SSE", "AES256").strip() or "AES256"
+        up_ttl = int(os.getenv("S3_PRESIGN_UPLOAD_TTL_SECONDS", "300") or "300")
+        dl_ttl = int(os.getenv("S3_PRESIGN_DOWNLOAD_TTL_SECONDS", "120") or "120")
+        return cls(
+            bucket=bucket,
+            region=region,
+            sse_mode=sse,
+            presign_upload_ttl_seconds=up_ttl,
+            presign_download_ttl_seconds=dl_ttl,
+            client=client,
+        )
+
+    @staticmethod
+    def _normalize_key(storage_key: str) -> str:
+        if not storage_key or "\x00" in storage_key:
+            raise StorageAccessError("Invalid S3 object key.")
+        normalized = storage_key.replace("\\", "/").lstrip("/")
+        if ".." in Path(normalized).parts:
+            raise StorageAccessError("Path traversal detected in S3 object key.")
+        return normalized
+
+    def save_bytes(self, storage_key: str, data: bytes) -> None:
+        key = self._normalize_key(storage_key)
+        try:
+            self._client.put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=data,
+                ServerSideEncryption=self.sse_mode,
+            )
+        except Exception as exc:
+            raise StorageAccessError("Failed to upload document object to S3.") from exc
+
+    def read_bytes(self, storage_key: str) -> bytes:
+        key = self._normalize_key(storage_key)
+        try:
+            resp = self._client.get_object(Bucket=self.bucket, Key=key)
+            return bytes(resp["Body"].read())
+        except Exception as exc:
+            raise StorageAccessError("Stored S3 document binary is unavailable.") from exc
+
+    def head_object(self, storage_key: str) -> Dict[str, Any]:
+        key = self._normalize_key(storage_key)
+        try:
+            resp = self._client.head_object(Bucket=self.bucket, Key=key)
+            return {
+                "content_length": int(resp.get("ContentLength", 0)),
+                "content_type": str(resp.get("ContentType", "")),
+                "etag": str(resp.get("ETag", "")).strip('"'),
+            }
+        except Exception as exc:
+            raise StorageAccessError("S3 document object was not found or cannot be verified.") from exc
+
+    def exists(self, storage_key: str) -> bool:
+        try:
+            self.head_object(storage_key)
+            return True
+        except StorageAccessError:
+            return False
+
+    def delete(self, storage_key: str) -> None:
+        key = self._normalize_key(storage_key)
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=key)
+        except Exception as exc:
+            raise StorageAccessError("Failed to delete document object from S3.") from exc
+
+    def create_presigned_upload_url(
+        self,
+        storage_key: str,
+        *,
+        content_type: str,
+        expires_in: Optional[int] = None,
+    ) -> Tuple[str, int]:
+        key = self._normalize_key(storage_key)
+        ttl = max(30, min(int(expires_in or self.presign_upload_ttl_seconds), 3600))
+        try:
+            url = self._client.generate_presigned_url(
+                ClientMethod="put_object",
+                Params={
+                    "Bucket": self.bucket,
+                    "Key": key,
+                    "ContentType": content_type,
+                    "ServerSideEncryption": self.sse_mode,
+                },
+                ExpiresIn=ttl,
+            )
+            return str(url), ttl
+        except Exception as exc:
+            raise StorageAccessError("Unable to generate presigned S3 upload URL.") from exc
+
+    def create_presigned_download_url(
+        self,
+        storage_key: str,
+        *,
+        filename: str,
+        content_type: str,
+        expires_in: Optional[int] = None,
+    ) -> Tuple[str, int]:
+        key = self._normalize_key(storage_key)
+        ttl = max(30, min(int(expires_in or self.presign_download_ttl_seconds), 3600))
+        ascii_name = safe_content_disposition_filename(filename)
+        encoded_utf8_name = quote(filename, safe="")
+        disposition = f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded_utf8_name}'
+        try:
+            url = self._client.generate_presigned_url(
+                ClientMethod="get_object",
+                Params={
+                    "Bucket": self.bucket,
+                    "Key": key,
+                    "ResponseContentDisposition": disposition,
+                    "ResponseContentType": content_type,
+                },
+                ExpiresIn=ttl,
+            )
+            return str(url), ttl
+        except Exception as exc:
+            raise StorageAccessError("Unable to generate presigned S3 download URL.") from exc
+
+
+def build_document_storage_from_env(
+    storage_config: Optional[DocumentStorageConfig] = None,
+) -> DocumentStorageBackend:
+    """Return S3DocumentStorage when DOCUMENT_STORAGE_BACKEND=s3, else LocalFilesystemDocumentStorage."""
+    backend = os.getenv("DOCUMENT_STORAGE_BACKEND", "local").strip().lower()
+    if backend == "s3":
+        return S3DocumentStorage.from_env()
+    cfg = storage_config or DocumentStorageConfig.from_env()
+    return LocalFilesystemDocumentStorage(base_dir=cfg.storage_dir)
+
+
+def validate_presign_metadata(
+    *,
+    filename: Optional[str],
+    content_type: Optional[str],
+    file_size: int,
+    shipment_id: str,
+    config: Optional[DocumentStorageConfig] = None,
+) -> ValidatedUpload:
+    """Validate file metadata before issuing a presigned S3 upload URL."""
+    cfg = config or DocumentStorageConfig.from_env()
+    safe_name = sanitize_filename(filename)
+    ext = Path(safe_name).suffix.lower().lstrip(".")
+    if not ext or ext not in cfg.allowed_document_types:
+        raise DocumentValidationError(
+            f"Unsupported document extension '.{ext}'. Allowed: {sorted(cfg.allowed_document_types)}."
+        )
+    if file_size <= 0:
+        raise DocumentValidationError("File size must be greater than 0 bytes.")
+    if file_size > cfg.max_bytes:
+        raise OversizedDocumentError(
+            f"File size ({file_size} bytes) exceeds max allowed size ({cfg.max_document_size_mb:g} MB)."
+        )
+    if content_type:
+        base_mime = content_type.split(";")[0].strip().lower()
+        if base_mime and base_mime != "application/octet-stream":
+            allowed_mimes = ACCEPTED_MIMES_BY_EXT.get(ext, frozenset())
+            if base_mime not in allowed_mimes:
+                raise DocumentValidationError(
+                    f"MIME type '{base_mime}' does not match '{ext}' file format."
+                )
+    canonical_mime = CANONICAL_MIME_BY_EXT.get(ext, "application/octet-stream")
+    safe_shipment = _SAFE_DIR_RE.sub("_", shipment_id.strip()) or "shipment"
+    storage_key = f"shipments/{safe_shipment}/{uuid.uuid4().hex}/{safe_name}"
+    return ValidatedUpload(
+        safe_original_filename=safe_name,
+        file_format=ext,
+        canonical_mime_type=canonical_mime,
+        file_size=file_size,
+        checksum_sha256="0" * 64,
+        storage_key=storage_key,
+    )
 
 
 @dataclass(frozen=True)

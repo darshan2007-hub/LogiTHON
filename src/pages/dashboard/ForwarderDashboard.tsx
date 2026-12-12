@@ -331,14 +331,26 @@ export const ForwarderDashboard: React.FC = () => {
                 <Link
                   key={d.id}
                   to={`/documents/${d.id}`}
-                  className="flex items-center justify-between px-4 py-2.5 text-xs hover:bg-[#FAF8F5]"
+                  className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs hover:bg-[#FAF8F5]"
                 >
-                  <span className="truncate font-medium text-[#1A1A1A] max-w-[180px]">
-                    {d.type}
-                  </span>
+                  <div className="min-w-0">
+                    <span className="block truncate font-medium text-[#1A1A1A] max-w-[180px]">
+                      {d.type}
+                    </span>
+                    {(d.errors.length > 0 || d.missingFields.length > 0) && (
+                      <span className="block truncate text-[11px] text-[#B42318] max-w-[190px]">
+                        {d.errors[0] || `Missing: ${d.missingFields.join(', ')}`}
+                      </span>
+                    )}
+                  </div>
                   <StatusBadge status={d.reviewStatus} />
                 </Link>
               ))}
+              {documents.some((d) => d.errors.length > 0 || d.missingFields.length > 0) && (
+                <div className="bg-[#FDF4ED] px-4 py-2 text-[11px] text-[#9A3412]">
+                  {documents.filter((d) => d.errors.length > 0 || d.missingFields.length > 0).length} document(s) flagged with validation issues.
+                </div>
+              )}
             </div>
           </section>
         </div>

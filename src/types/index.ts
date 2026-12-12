@@ -163,6 +163,10 @@ export interface DocumentItem {
   errors: string[];
   extractedFields: ExtractedField[];
   reviewerNotes?: string;
+  backendDocumentId?: string;
+  version?: number;
+  versionGroupId?: string;
+  previousVersionId?: string;
 }
 
 export interface ChecklistItem {

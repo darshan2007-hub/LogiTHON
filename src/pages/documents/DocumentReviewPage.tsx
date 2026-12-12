@@ -1,11 +1,13 @@
-import React, { useState, useEffect } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import React, { useState, useEffect, useRef } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowLeft,
   Check,
   Download,
+  History,
   Save,
+  UploadCloud,
   XCircle,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
@@ -14,6 +16,12 @@ import { DocumentPreview } from '../../components/documents/DocumentPreview';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { ConfirmationModal } from '../../components/common/ConfirmationModal';
 import { EmptyState } from '../../components/common/EmptyState';
+import {
+  BackendDocumentMetadata,
+  fetchDocumentVersionHistoryApi,
+  getDocumentDownloadUrlApi,
+  USE_MOCK_DATA,
+} from '../../services/backendApi';
 import { DocumentStatus, ExtractedField } from '../../types';
 import { downloadTextFile } from '../../utils/formatters';
 import { canReviewDocuments } from '../../utils/permissions';
@@ -30,12 +38,14 @@ const ALL_DOC_STATUSES: DocumentStatus[] = [
 
 export const DocumentReviewPage: React.FC = () => {
   const { docId } = useParams<{ docId: string }>();
+  const navigate = useNavigate();
   const {
     user,
     documents,
     shipments,
     updateDocumentFields,
     updateDocumentStatus,
+    uploadCorrectedDocumentVersion,
   } = useApp();
   const canApproveOrReject = canReviewDocuments(user.role);
 
@@ -53,6 +63,9 @@ export const DocumentReviewPage: React.FC = () => {
   const [correctionReason, setCorrectionReason] = useState('');
   const [missingInfo, setMissingInfo] = useState('');
   const [correctionInstructions, setCorrectionInstructions] = useState('');
+  const [uploadingVersion, setUploadingVersion] = useState(false);
+  const [backendVersions, setBackendVersions] = useState<BackendDocumentMetadata[]>([]);
+  const versionInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (doc) {
@@ -61,11 +74,29 @@ export const DocumentReviewPage: React.FC = () => {
     }
   }, [doc]);
 
+  useEffect(() => {
+    let active = true;
+    if (!USE_MOCK_DATA && doc?.backendDocumentId) {
+      fetchDocumentVersionHistoryApi(doc.backendDocumentId, user.id, user.role)
+        .then((res) => {
+          if (active) setBackendVersions(res.versions);
+        })
+        .catch(() => {
+          if (active) setBackendVersions([]);
+        });
+    } else {
+      setBackendVersions([]);
+    }
+    return () => {
+      active = false;
+    };
+  }, [doc?.backendDocumentId, user.id, user.role]);
+
   if (!doc) {
     return (
       <EmptyState
         title="Document not found"
-        description="Select a document from the Document Centre to inspect extracted fields."
+        description="Select a document from the Document Centre to inspect document details."
         action={
           <Link
             to="/documents"
@@ -92,7 +123,21 @@ export const DocumentReviewPage: React.FC = () => {
     );
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
+    if (!USE_MOCK_DATA && doc.backendDocumentId) {
+      try {
+        const res = await getDocumentDownloadUrlApi(
+          doc.backendDocumentId,
+          user.id,
+          user.role
+        );
+        window.open(res.download_url, '_blank', 'noopener,noreferrer');
+        return;
+      } catch {
+        // Error toast already surfaced by apiRequest
+        return;
+      }
+    }
     const content = [
       `Document: ${doc.name} (${doc.type})`,
       `Shipment: ${doc.shipmentRef}`,
@@ -123,6 +168,35 @@ export const DocumentReviewPage: React.FC = () => {
         actions={
           <>
             <StatusBadge status={doc.reviewStatus} size="md" />
+            <input
+              ref={versionInputRef}
+              type="file"
+              accept=".pdf,.png,.jpg,.jpeg,.txt,.xlsx,.docx"
+              className="hidden"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                setUploadingVersion(true);
+                try {
+                  const created = await uploadCorrectedDocumentVersion(doc.id, file);
+                  if (created) {
+                    navigate(`/documents/${created.id}`);
+                  }
+                } finally {
+                  setUploadingVersion(false);
+                  if (versionInputRef.current) versionInputRef.current.value = '';
+                }
+              }}
+            />
+            <button
+              type="button"
+              disabled={uploadingVersion}
+              onClick={() => versionInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-sm bg-[#D94E28] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#BD411F] disabled:opacity-60"
+            >
+              <UploadCloud className="h-3.5 w-3.5" />
+              {uploadingVersion ? 'Uploading Version...' : 'Upload corrected version'}
+            </button>
             <button
               type="button"
               onClick={handleDownload}
@@ -162,15 +236,15 @@ export const DocumentReviewPage: React.FC = () => {
             </div>
           )}
 
-          {/* Editable Extracted Fields */}
+          {/* Editable Document Details */}
           <section className="border border-[#DDD8D0] bg-white p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#DDD8D0] pb-3">
               <div>
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-[#77736D]">
-                  Extracted Information
+                  Document Details · v{doc.version ?? 1}
                 </p>
                 <h2 className="font-serif text-lg font-semibold text-[#1A1A1A]">
-                  Verify & Edit Field Values
+                  Verify & Edit Document Details
                 </h2>
               </div>
               {canApproveOrReject ? (
@@ -289,6 +363,74 @@ export const DocumentReviewPage: React.FC = () => {
                   </button>
                 </div>
               )}
+            </div>
+          </section>
+
+          {/* Version History */}
+          <section className="border border-[#DDD8D0] bg-white p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-[#DDD8D0] pb-2.5">
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-[#77736D]" />
+                <h3 className="font-serif text-base font-semibold text-[#1A1A1A]">
+                  Version History
+                </h3>
+              </div>
+              <span className="text-xs text-[#77736D] tabular-nums">
+                Current: v{doc.version ?? 1}
+              </span>
+            </div>
+            <div className="divide-y divide-[#DDD8D0]">
+              {(backendVersions.length > 0
+                ? backendVersions.map((v) => ({
+                    id: v.document_id,
+                    version: v.version ?? 1,
+                    fileName: v.original_filename,
+                    uploadedBy: v.uploaded_by ?? doc.uploadedBy,
+                    uploadDate: (v.upload_timestamp ?? '').slice(0, 10) || doc.uploadDate,
+                    status: v.processing_status,
+                    linkedDocId: documents.find((d) => d.backendDocumentId === v.document_id)?.id,
+                  }))
+                : documents
+                    .filter((d) => {
+                      const group = doc.versionGroupId ?? doc.id;
+                      return (d.versionGroupId ?? d.id) === group || d.id === doc.id;
+                    })
+                    .sort((a, b) => (b.version ?? 1) - (a.version ?? 1))
+                    .map((d) => ({
+                      id: d.id,
+                      version: d.version ?? 1,
+                      fileName: d.fileName,
+                      uploadedBy: d.uploadedBy,
+                      uploadDate: d.uploadDate,
+                      status: d.reviewStatus,
+                      linkedDocId: d.id,
+                    }))
+              ).map((ver) => (
+                <div
+                  key={ver.id}
+                  className="flex items-center justify-between gap-3 py-2.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-medium text-[#1A1A1A] truncate">
+                      v{ver.version} · {ver.fileName}
+                    </p>
+                    <p className="text-[11px] text-[#77736D]">
+                      {ver.uploadedBy} · {ver.uploadDate}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <StatusBadge status={ver.status} />
+                    {ver.linkedDocId && ver.linkedDocId !== doc.id && (
+                      <Link
+                        to={`/documents/${ver.linkedDocId}`}
+                        className="text-[11px] font-medium text-[#D94E28] hover:underline"
+                      >
+                        View
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
           </section>
         </div>

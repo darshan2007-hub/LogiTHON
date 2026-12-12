@@ -11,6 +11,7 @@ interface DocumentUploadProps {
     type: DocumentItem['type'];
     fileName: string;
     fileSize: string;
+    file: File;
   }) => void;
 }
 
@@ -40,19 +41,19 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
   const [docType, setDocType] = useState<DocumentItem['type']>('Packing List');
   const [docName, setDocName] = useState('');
   const [dragActive, setDragActive] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<{
-    name: string;
-    size: string;
-  } | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const formatFileSize = (bytes: number): string => {
+    const kb = Math.max(1, Math.round(bytes / 1024));
+    return kb > 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`;
+  };
 
   const handleFilePick = (file?: File) => {
     if (!file) return;
-    const kb = Math.max(12, Math.round(file.size / 1024));
-    setSelectedFile({
-      name: file.name,
-      size: kb > 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`,
-    });
+    setSelectedFile(file);
+    setFileError(null);
     if (!docName.trim()) {
       setDocName(file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '));
     }
@@ -61,19 +62,24 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!shipmentId) return;
-    const fileName =
-      selectedFile?.name ??
-      `${docType.replace(/\s+/g, '_')}_${Date.now().toString().slice(-4)}.pdf`;
-    const fileSize = selectedFile?.size ?? '340 KB';
+    if (!selectedFile) {
+      setFileError('Please select a file before uploading.');
+      return;
+    }
+    setFileError(null);
     onUpload({
       shipmentId,
-      name: docName.trim() || `${docType} — Uploaded`,
+      name: docName.trim() || `${docType} — ${selectedFile.name}`,
       type: docType,
-      fileName,
-      fileSize,
+      fileName: selectedFile.name,
+      fileSize: formatFileSize(selectedFile.size),
+      file: selectedFile,
     });
     setDocName('');
     setSelectedFile(null);
+    if (inputRef.current) {
+      inputRef.current.value = '';
+    }
   };
 
   return (
@@ -162,7 +168,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         <input
           ref={inputRef}
           type="file"
-          accept=".pdf,.png,.jpg,.jpeg,.csv,.xlsx,.doc,.docx"
+          accept=".pdf,.png,.jpg,.jpeg,.txt,.xlsx,.docx"
           className="hidden"
           onChange={(e) => handleFilePick(e.target.files?.[0])}
         />
@@ -170,7 +176,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           <div className="flex items-center gap-2.5 text-sm text-[#1A1A1A]">
             <FileText className="h-5 w-5 text-[#D94E28]" />
             <span className="font-medium">{selectedFile.name}</span>
-            <span className="text-xs text-[#77736D]">({selectedFile.size})</span>
+            <span className="text-xs text-[#77736D]">({formatFileSize(selectedFile.size)})</span>
           </div>
         ) : (
           <>
@@ -185,10 +191,15 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
         )}
       </div>
 
+      {fileError && (
+        <p className="text-xs font-medium text-[#B42318]">{fileError}</p>
+      )}
+
       <div className="flex items-center justify-end gap-3">
         <button
           type="submit"
-          className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BD411F] active:scale-[0.98] transition-all"
+          disabled={!selectedFile}
+          className="rounded-sm bg-[#D94E28] px-4 py-2 text-xs font-medium text-white hover:bg-[#BD411F] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.98] transition-all"
         >
           Upload to Shipment Workspace
         </button>

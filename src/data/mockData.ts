@@ -1042,7 +1042,7 @@ export const INITIAL_ALERTS: BlockerAlert[] = [
     detectedAt: '2026-12-08 16:40',
     sourceMode: 'Live Workspace',
     resolved: false,
-    recommendedAction: 'Edit extracted fields or upload corrected certificate before Dec 11.',
+    recommendedAction: 'Edit document details or upload corrected certificate before Dec 11.',
     targetPath: '/documents/doc-202',
   },
   {

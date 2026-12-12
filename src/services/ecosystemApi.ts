@@ -17,16 +17,10 @@ import {
   WarehouseOperationRecord,
 } from '../types';
 
-export function toBackendRole(role: StakeholderRole): string {
-  switch (role) {
-    case 'customs':
-      return 'customs_broker';
-    case 'shipping_liner':
-      return 'shipping_line';
-    default:
-      return role;
-  }
-}
+import { toBackendRole } from '../lib/roles';
+import { buildAuthHeaders } from './backendApi';
+
+export { toBackendRole };
 
 export function resolveEmailPersonaOverride(email: string): {
   userId: string;
@@ -90,12 +84,10 @@ function buildHeaders(
   role: StakeholderRole,
   extra?: Record<string, string>
 ): Record<string, string> {
-  return {
+  return buildAuthHeaders(actorId, role, {
     'Content-Type': 'application/json',
-    'X-Dev-Actor': actorId,
-    'X-Dev-Role': toBackendRole(role),
     ...extra,
-  };
+  });
 }
 
 async function parseJson<T>(res: Response): Promise<T> {

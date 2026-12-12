@@ -11,10 +11,12 @@ import { FilterDropdown } from '../../components/common/FilterDropdown';
 import { StatusBadge } from '../../components/common/StatusBadge';
 import { EmptyState } from '../../components/common/EmptyState';
 import { DocumentItem } from '../../types';
+import { getDocumentDownloadUrlApi, USE_MOCK_DATA } from '../../services/backendApi';
 import { downloadTextFile } from '../../utils/formatters';
 
 export const DocumentCentrePage: React.FC = () => {
   const {
+    user,
     shipments,
     documents,
     checklists,
@@ -47,7 +49,21 @@ export const DocumentCentrePage: React.FC = () => {
     return checklists.filter((c) => c.shipmentId === shipmentFilter);
   }, [checklists, shipmentFilter]);
 
-  const handleDownload = (doc: DocumentItem) => {
+  const handleDownload = async (doc: DocumentItem) => {
+    if (!USE_MOCK_DATA && doc.backendDocumentId) {
+      try {
+        const res = await getDocumentDownloadUrlApi(
+          doc.backendDocumentId,
+          user.id,
+          user.role
+        );
+        window.open(res.download_url, '_blank', 'noopener,noreferrer');
+        return;
+      } catch {
+        // Error toast already surfaced by apiRequest
+        return;
+      }
+    }
     const text = [
       `Document: ${doc.name}`,
       `Type: ${doc.type}`,
@@ -158,6 +174,11 @@ export const DocumentCentrePage: React.FC = () => {
                           {doc.name}
                         </Link>
                         <span className="text-xs text-[#77736D]">{doc.type}</span>
+                        {(doc.errors.length > 0 || doc.missingFields.length > 0) && (
+                          <p className="mt-1 text-[11px] text-[#B42318] truncate">
+                            {doc.errors[0] || `Missing: ${doc.missingFields.join(', ')}`}
+                          </p>
+                        )}
                       </td>
                       <td className="px-4 py-3.5 font-mono text-xs font-medium text-[#1A1A1A]">
                         {doc.shipmentRef}

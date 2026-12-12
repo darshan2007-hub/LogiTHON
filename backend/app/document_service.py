@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple
@@ -11,9 +12,14 @@ from app.document_agent import DocumentAgent, DocumentQuarantinedError
 from app.document_storage import (
     DocumentStorageBackend,
     DocumentStorageConfig,
+    DocumentValidationError,
     LocalFilesystemDocumentStorage,
     MalwareScanner,
     NoOpMalwareScanner,
+    S3DocumentStorage,
+    StorageAccessError,
+    build_document_storage_from_env,
+    validate_presign_metadata,
     validate_uploaded_file,
 )
 from app.document_validator import DocumentValidator
@@ -32,8 +38,10 @@ from app.schemas import (
     DocumentReviewHistoryRecord,
     DocumentReviewRequest,
     DocumentStatus,
+    DocumentType,
     DocumentValidationResult,
     DocumentValidationStatus,
+    DocumentVersionHistoryResponse,
     LogisticsPlanResponse,
     MalwareScanStatus,
     ShipmentDocumentRequirementsRecord,
@@ -60,9 +68,7 @@ class DocumentService:
     ) -> None:
         self.data_loader = data_loader or LogisticsDataLoader()
         self.storage_config = storage_config or DocumentStorageConfig.from_env()
-        self.storage = storage or LocalFilesystemDocumentStorage(
-            base_dir=self.storage_config.storage_dir
-        )
+        self.storage = storage or build_document_storage_from_env(self.storage_config)
         self.malware_scanner = malware_scanner or NoOpMalwareScanner()
         self.event_service = event_service or EventService(data_loader=self.data_loader)
         self.document_agent = document_agent or DocumentAgent(
@@ -109,9 +115,27 @@ class DocumentService:
         data: bytes,
         uploaded_by: str,
         auto_process: bool = False,
+        replaces_document_id: Optional[str] = None,
     ) -> Tuple[DocumentMetadata, Optional[DocumentProcessResponse]]:
         """Validate, scan, store bytes securely, persist metadata, and emit DOCUMENT_UPLOADED."""
         self._require_shipment(shipment_id)
+        prev_doc: Optional[DocumentMetadata] = None
+        version_number = 1
+        version_group_id: Optional[str] = None
+        if replaces_document_id:
+            prev_doc = self.data_loader.get_document(replaces_document_id)
+            if prev_doc.shipment_id != shipment_id:
+                raise DocumentValidationError(
+                    f"Document '{replaces_document_id}' does not belong to shipment '{shipment_id}'."
+                )
+            version_group_id = prev_doc.version_group_id or prev_doc.document_id
+            existing_versions = [
+                d.version
+                for d in self.data_loader.list_documents(shipment_id)
+                if (d.version_group_id or d.document_id) == version_group_id
+            ]
+            version_number = max(existing_versions, default=prev_doc.version) + 1
+
         validated = validate_uploaded_file(
             filename=filename,
             content_type=content_type,
@@ -130,6 +154,8 @@ class DocumentService:
         try:
             now = datetime.now(timezone.utc)
             doc_id = f"DOC-{uuid.uuid4().hex[:12].upper()}"
+            if not version_group_id:
+                version_group_id = doc_id
             initial_status = (
                 DocumentStatus.QUARANTINED
                 if scan_status == MalwareScanStatus.QUARANTINED
@@ -140,6 +166,7 @@ class DocumentService:
                 document_id=doc_id,
                 shipment_id=shipment_id,
                 original_filename=validated.safe_original_filename,
+                document_type=prev_doc.document_type if prev_doc else DocumentType.OTHER,
                 file_format=validated.file_format,
                 mime_type=validated.canonical_mime_type,
                 file_size=validated.file_size,
@@ -150,6 +177,9 @@ class DocumentService:
                 malware_scan_status=scan_status,
                 malware_scan_detail=scan_detail,
                 review_required=(scan_status == MalwareScanStatus.QUARANTINED),
+                version=version_number,
+                version_group_id=version_group_id,
+                previous_version_id=prev_doc.document_id if prev_doc else None,
                 created_at=now,
                 updated_at=now,
             )
@@ -204,6 +234,45 @@ class DocumentService:
         docs = self.data_loader.list_documents(shipment_id)
         return DocumentListResponse(shipment_id=shipment_id, count=len(docs), documents=docs)
 
+    def upload_corrected_version(
+        self,
+        *,
+        document_id: str,
+        filename: Optional[str],
+        content_type: Optional[str],
+        data: bytes,
+        uploaded_by: str,
+        auto_process: bool = True,
+    ) -> Tuple[DocumentMetadata, Optional[DocumentProcessResponse]]:
+        """Upload a corrected file creating a new version linked to document_id."""
+        existing = self.data_loader.get_document(document_id)
+        return self.upload_document(
+            shipment_id=existing.shipment_id,
+            filename=filename,
+            content_type=content_type,
+            data=data,
+            uploaded_by=uploaded_by,
+            auto_process=auto_process,
+            replaces_document_id=document_id,
+        )
+
+    def get_version_history(self, document_id: str) -> DocumentVersionHistoryResponse:
+        """Return all versions belonging to the logical document group (newest first)."""
+        doc = self.data_loader.get_document(document_id)
+        group_id = doc.version_group_id or doc.document_id
+        all_docs = self.data_loader.list_documents(doc.shipment_id)
+        versions = [
+            d
+            for d in all_docs
+            if (d.version_group_id or d.document_id) == group_id or d.document_id == doc.document_id
+        ]
+        versions.sort(key=lambda d: (d.version, d.upload_timestamp), reverse=True)
+        return DocumentVersionHistoryResponse(
+            document_id=document_id,
+            shipment_id=doc.shipment_id,
+            versions=versions,
+        )
+
     def get_document(self, document_id: str) -> DocumentMetadata:
         return self.data_loader.get_document(document_id)
 
@@ -232,6 +301,227 @@ class DocumentService:
         storage_key = self.data_loader.get_document_storage_key(document_id)
         raw_bytes = self.storage.read_bytes(storage_key)
         return metadata, raw_bytes
+
+    def presign_upload(
+        self,
+        *,
+        shipment_id: str,
+        filename: str,
+        content_type: str,
+        file_size: int,
+        replaces_document_id: Optional[str] = None,
+    ) -> dict:
+        """Validate metadata and return a short-lived S3 presigned PUT URL."""
+        self._require_shipment(shipment_id)
+        if replaces_document_id:
+            prev_doc = self.data_loader.get_document(replaces_document_id)
+            if prev_doc.shipment_id != shipment_id:
+                raise DocumentValidationError(
+                    f"Document '{replaces_document_id}' does not belong to shipment '{shipment_id}'."
+                )
+        if not isinstance(self.storage, S3DocumentStorage):
+            raise StorageAccessError(
+                "Presigned S3 upload URLs require DOCUMENT_STORAGE_BACKEND=s3."
+            )
+        validated = validate_presign_metadata(
+            filename=filename,
+            content_type=content_type,
+            file_size=file_size,
+            shipment_id=shipment_id,
+            config=self.storage_config,
+        )
+        upload_url, ttl = self.storage.create_presigned_upload_url(
+            validated.storage_key,
+            content_type=validated.canonical_mime_type,
+        )
+        return {
+            "upload_url": upload_url,
+            "object_key": validated.storage_key,
+            "method": "PUT",
+            "headers": {
+                "Content-Type": validated.canonical_mime_type,
+                "x-amz-server-side-encryption": self.storage.sse_mode,
+            },
+            "expires_in_seconds": ttl,
+            "canonical_mime_type": validated.canonical_mime_type,
+            "safe_filename": validated.safe_original_filename,
+        }
+
+    def confirm_s3_upload(
+        self,
+        *,
+        shipment_id: str,
+        object_key: str,
+        filename: str,
+        content_type: str,
+        file_size: int,
+        document_type: DocumentType = DocumentType.OTHER,
+        uploaded_by: str,
+        auto_process: bool = True,
+        replaces_document_id: Optional[str] = None,
+    ) -> Tuple[DocumentMetadata, Optional[DocumentProcessResponse]]:
+        """Verify S3 object exists and is valid, save PostgreSQL metadata, and emit event."""
+        self._require_shipment(shipment_id)
+        if not isinstance(self.storage, S3DocumentStorage):
+            raise StorageAccessError(
+                "Confirming S3 uploads requires DOCUMENT_STORAGE_BACKEND=s3."
+            )
+
+        safe_shipment = re.sub(r"[^A-Za-z0-9_-]+", "_", shipment_id.strip()) or "shipment"
+        normalized_key = object_key.replace("\\", "/").lstrip("/")
+        if not normalized_key.startswith(f"shipments/{safe_shipment}/"):
+            raise DocumentValidationError("S3 object key does not belong to this shipment.")
+
+        prev_doc: Optional[DocumentMetadata] = None
+        version_number = 1
+        version_group_id: Optional[str] = None
+        if replaces_document_id:
+            prev_doc = self.data_loader.get_document(replaces_document_id)
+            if prev_doc.shipment_id != shipment_id:
+                raise DocumentValidationError(
+                    f"Document '{replaces_document_id}' does not belong to shipment '{shipment_id}'."
+                )
+            version_group_id = prev_doc.version_group_id or prev_doc.document_id
+            existing_versions = [
+                d.version
+                for d in self.data_loader.list_documents(shipment_id)
+                if (d.version_group_id or d.document_id) == version_group_id
+            ]
+            version_number = max(existing_versions, default=prev_doc.version) + 1
+
+        # Verify S3 object actually exists before inspecting/registering
+        head = self.storage.head_object(normalized_key)
+        raw_bytes = self.storage.read_bytes(normalized_key)
+
+        try:
+            validated = validate_uploaded_file(
+                filename=filename,
+                content_type=content_type,
+                data=raw_bytes,
+                shipment_id=shipment_id,
+                config=self.storage_config,
+            )
+            scan_status, scan_detail = self.malware_scanner.scan(
+                raw_bytes,
+                filename=validated.safe_original_filename,
+                mime_type=validated.canonical_mime_type,
+            )
+        except Exception:
+            try:
+                self.storage.delete(normalized_key)
+            except Exception:
+                pass
+            raise
+
+        now = datetime.now(timezone.utc)
+        doc_id = f"DOC-{uuid.uuid4().hex[:12].upper()}"
+        if not version_group_id:
+            version_group_id = doc_id
+        initial_status = (
+            DocumentStatus.QUARANTINED
+            if scan_status == MalwareScanStatus.QUARANTINED
+            else DocumentStatus.UPLOADED
+        )
+        effective_doc_type = (
+            prev_doc.document_type
+            if prev_doc is not None and document_type == DocumentType.OTHER
+            else document_type
+        )
+        metadata = DocumentMetadata(
+            document_id=doc_id,
+            shipment_id=shipment_id,
+            original_filename=validated.safe_original_filename,
+            document_type=effective_doc_type,
+            file_format=validated.file_format,
+            mime_type=validated.canonical_mime_type,
+            file_size=head.get("content_length") or validated.file_size,
+            checksum_sha256=validated.checksum_sha256,
+            upload_timestamp=now,
+            uploaded_by=uploaded_by,
+            processing_status=initial_status,
+            malware_scan_status=scan_status,
+            malware_scan_detail=scan_detail,
+            review_required=(scan_status == MalwareScanStatus.QUARANTINED),
+            version=version_number,
+            version_group_id=version_group_id,
+            previous_version_id=prev_doc.document_id if prev_doc else None,
+            created_at=now,
+            updated_at=now,
+        )
+        saved = self.data_loader.save_document(metadata, storage_key=normalized_key)
+
+        self._log_activity(
+            shipment_id=shipment_id,
+            actor_id=uploaded_by,
+            action=ActivityAction.DOCUMENT_UPLOADED,
+            description=(
+                f"Uploaded S3 document '{saved.original_filename}' ({saved.document_id}, "
+                f"v{saved.version})."
+            ),
+            related_record_id=saved.document_id,
+        )
+        self.event_service.publish_event(
+            AgentEventCreateRequest(
+                shipment_id=shipment_id,
+                event_type=AgentEventType.DOCUMENT_UPLOADED,
+                source_agent=AgentName.DOCUMENT_AGENT,
+                idempotency_key=f"doc:{saved.document_id}:uploaded",
+                payload=AgentEventPayload(
+                    summary=f"Document {saved.document_id} uploaded to S3 for shipment {shipment_id}.",
+                    data_source="system",
+                    related_record_id=saved.document_id,
+                    status=saved.processing_status.value,
+                    details={
+                        "document_id": saved.document_id,
+                        "file_format": saved.file_format,
+                        "malware_scan_status": saved.malware_scan_status.value,
+                        "storage_backend": "s3",
+                    },
+                ),
+            ),
+            authenticated_source_agent=AgentName.DOCUMENT_AGENT,
+        )
+
+        if auto_process and initial_status != DocumentStatus.QUARANTINED:
+            process_res = self.document_agent.process_document(saved.document_id)
+            return process_res.document, process_res
+
+        return saved, None
+
+    def get_presigned_download_url(self, document_id: str) -> Tuple[DocumentMetadata, str, int]:
+        """Return a short-lived S3 presigned GET URL (or local API fallback path)."""
+        metadata = self.data_loader.get_document(document_id)
+        if (
+            metadata.processing_status == DocumentStatus.QUARANTINED
+            or metadata.malware_scan_status == MalwareScanStatus.QUARANTINED
+        ):
+            raise DocumentQuarantinedError(
+                f"Document '{document_id}' is quarantined and cannot be downloaded."
+            )
+        storage_key = self.data_loader.get_document_storage_key(document_id)
+        if isinstance(self.storage, S3DocumentStorage):
+            url, ttl = self.storage.create_presigned_download_url(
+                storage_key,
+                filename=metadata.original_filename,
+                content_type=metadata.mime_type,
+            )
+            return metadata, url, ttl
+        return metadata, f"/api/v1/documents/{document_id}/download", 0
+
+    def delete_document(self, document_id: str, *, actor_id: str) -> DocumentMetadata:
+        """Delete document object from storage and remove metadata from database."""
+        metadata = self.data_loader.get_document(document_id)
+        storage_key = self.data_loader.get_document_storage_key(document_id)
+        self.storage.delete(storage_key)
+        self.data_loader.delete_document(document_id)
+        self._log_activity(
+            shipment_id=metadata.shipment_id,
+            actor_id=actor_id,
+            action=ActivityAction.DOCUMENT_UPLOADED,
+            description=f"Deleted document '{metadata.original_filename}' ({document_id}).",
+            related_record_id=document_id,
+        )
+        return metadata
 
     def configure_requirements(
         self,

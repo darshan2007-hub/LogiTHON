@@ -1176,6 +1176,9 @@ class DocumentMetadata(BaseModel):
     review_required: bool = False
     processing_attempts: int = Field(default=0, ge=0)
     last_error: Optional[str] = Field(default=None, max_length=500)
+    version: int = Field(default=1, ge=1)
+    version_group_id: Optional[str] = Field(default=None, max_length=64)
+    previous_version_id: Optional[str] = Field(default=None, max_length=64)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -1357,6 +1360,78 @@ class DocumentListResponse(BaseModel):
     shipment_id: str
     count: int
     documents: List[DocumentMetadata] = Field(default_factory=list)
+
+
+class DocumentVersionHistoryResponse(BaseModel):
+    """Response listing all versions of a logical document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    shipment_id: str
+    versions: List[DocumentMetadata] = Field(default_factory=list)
+
+
+class PresignDocumentUploadRequest(BaseModel):
+    """Request to generate a short-lived S3 presigned upload URL."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = Field(..., min_length=3, max_length=128)
+    file_size: int = Field(..., ge=1)
+    document_type: DocumentType = DocumentType.OTHER
+    replaces_document_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class PresignDocumentUploadResponse(BaseModel):
+    """Short-lived S3 presigned upload URL and server-assigned object key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    upload_url: str
+    object_key: str
+    method: Literal["PUT"] = "PUT"
+    headers: Dict[str, str] = Field(default_factory=dict)
+    expires_in_seconds: int
+    canonical_mime_type: str
+    safe_filename: str
+
+
+class ConfirmDocumentUploadRequest(BaseModel):
+    """Confirm direct S3 upload so backend can verify the object and persist metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    object_key: str = Field(..., min_length=1, max_length=512)
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = Field(..., min_length=3, max_length=128)
+    file_size: int = Field(..., ge=1)
+    document_type: DocumentType = DocumentType.OTHER
+    auto_process: bool = True
+    replaces_document_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class PresignDocumentDownloadResponse(BaseModel):
+    """Short-lived authorized download URL (presigned S3 URL or local API fallback)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    download_url: str
+    expires_in_seconds: int
+    filename: str
+    mime_type: str
+
+
+class DocumentDeleteResponse(BaseModel):
+    """Confirmation of authorized document deletion."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str
+    shipment_id: str
+    deleted: bool = True
 
 
 class DocumentProcessResponse(BaseModel):
@@ -1830,6 +1905,9 @@ class WorkflowEventOutboxRecord(BaseModel):
     published_event_id: Optional[str] = None
     attempt_count: int = Field(default=0, ge=0)
     last_error: Optional[str] = Field(default=None, max_length=500)
+    version: int = Field(default=1, ge=1)
+    version_group_id: Optional[str] = Field(default=None, max_length=64)
+    previous_version_id: Optional[str] = Field(default=None, max_length=64)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

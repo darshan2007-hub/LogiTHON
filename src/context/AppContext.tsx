@@ -1,20 +1,27 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import {
   analyzeBackendBlockers,
+  BackendDocumentResponse,
   checkBackendHealth,
+  clearAuthToken,
   createBackendTask,
+  DemoLoginResponse,
   ensureBackendShipmentSeeded,
   generateBackendPlan,
+  registerApiToastHandler,
+  registerBackendOfflineListener,
+  reviewBackendDocumentApi,
   runBackendCoordinationCycle,
   uploadAndProcessBackendDocument,
+  uploadCorrectedDocumentVersionApi,
+  USE_MOCK_DATA,
 } from '../services/backendApi';
+import { toFrontendRole } from '../lib/roles';
 import { triggerDocumentAutomation } from '../services/automationApi';
 import {
   createEcosystemShipmentApi,
   fetchEcosystemOverview,
-  registerEcosystemProvider,
   resolveEmailPersonaOverride,
-  toBackendRole,
 } from '../services/ecosystemApi';
 import {
   ActivityEvent,
@@ -34,7 +41,6 @@ import {
   FreightQuotation,
   InvitationStatus,
   LogisticsTask,
-  ProviderCategory,
   SailingStatus,
   Shipment,
   ShipmentStakeholder,
@@ -72,6 +78,7 @@ interface AppContextValue {
   isAuthenticated: boolean;
   user: UserProfile;
   login: (email: string, role?: StakeholderRole, remember?: boolean) => void;
+  loginWithSession: (session: DemoLoginResponse) => void;
   register: (payload: {
     name: string;
     email: string;
@@ -79,7 +86,6 @@ interface AppContextValue {
     title: string;
     phone: string;
     location: string;
-    role: StakeholderRole;
   }) => void;
   logout: () => void;
   switchRole: (role: StakeholderRole) => void;
@@ -111,7 +117,9 @@ interface AppContextValue {
     type: DocumentItem['type'];
     fileName: string;
     fileSize: string;
+    file: File;
   }) => DocumentItem;
+  uploadCorrectedDocumentVersion: (docId: string, file: File) => Promise<DocumentItem | null>;
   processDocument: (docId: string) => void;
   updateDocumentFields: (
     docId: string,
@@ -211,6 +219,8 @@ interface AppContextValue {
   updateBillOfLadingStatus: (blId: string, status: BillOfLadingStatus) => void;
 
   backendStatus: { connected: boolean; backend?: string; version?: string };
+  backendOffline: boolean;
+  backendOfflineReason: string | null;
   coordinationPhase: string | null;
   syncShipmentWithAgents: (shipmentId: string) => Promise<void>;
   ecosystemOverview: EcosystemOverviewResponse | null;
@@ -253,15 +263,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     backend?: string;
     version?: string;
   }>({ connected: false });
+  const [backendOffline, setBackendOffline] = useState<boolean>(false);
+  const [backendOfflineReason, setBackendOfflineReason] = useState<string | null>(null);
   const [coordinationPhase, setCoordinationPhase] = useState<string | null>(null);
   const [ecosystemOverview, setEcosystemOverview] = useState<EcosystemOverviewResponse | null>(null);
 
   const refreshEcosystem = useCallback(async () => {
+    if (USE_MOCK_DATA) return;
     try {
       const overview = await fetchEcosystemOverview(user.id, user.role);
       setEcosystemOverview(overview);
-    } catch {
-      // Backend optional fallback
+      setBackendOffline(false);
+      setBackendOfflineReason(null);
+    } catch (err) {
+      setBackendOffline(true);
+      setBackendOfflineReason(
+        err instanceof Error ? err.message : 'Unable to reach ecosystem backend.'
+      );
     }
   }, [user.id, user.role]);
 
@@ -272,6 +290,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [isAuthenticated, refreshEcosystem]);
 
   useEffect(() => {
+    registerBackendOfflineListener((offline, reason) => {
+      setBackendOffline(offline);
+      setBackendOfflineReason(offline ? (reason ?? null) : null);
+      if (offline) {
+        setBackendStatus((prev) => ({ ...prev, connected: false }));
+      }
+    });
+    return () => registerBackendOfflineListener(null);
+  }, []);
+
+  useEffect(() => {
     let active = true;
     checkBackendHealth().then((health) => {
       if (!active || !health) return;
@@ -280,6 +309,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         backend: health.data_backend,
         version: health.version,
       });
+      setBackendOffline(false);
     });
     return () => {
       active = false;
@@ -293,6 +323,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4500);
   }, []);
+
+  useEffect(() => {
+    registerApiToastHandler(addToast);
+    return () => registerApiToastHandler(null);
+  }, [addToast]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -363,6 +398,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [addToast]
   );
 
+  const loginWithSession = useCallback(
+    (session: DemoLoginResponse) => {
+      const mappedRole = toFrontendRole(session.role);
+      const baseProfile = DEMO_PROFILES[mappedRole];
+      const profile: UserProfile = {
+        ...baseProfile,
+        id: session.user_id,
+        name: session.name,
+        email: session.email,
+        company: session.company,
+        role: mappedRole,
+        avatarInitials: session.avatar_initials || baseProfile.avatarInitials,
+      };
+      setUser(profile);
+      setIsAuthenticated(true);
+      addToast({
+        title: `Signed in as ${profile.name}`,
+        description: `${profile.company} workspace ready.`,
+        variant: 'success',
+      });
+    },
+    [addToast]
+  );
+
   const register = useCallback(
     (payload: {
       name: string;
@@ -371,7 +430,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       title: string;
       phone: string;
       location: string;
-      role: StakeholderRole;
     }) => {
       const initials = payload.name
         .split(' ')
@@ -381,7 +439,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .slice(0, 2);
       const newId = `USR-${Date.now()}`;
       setUser({
-        ...DEMO_PROFILES[payload.role],
+        ...DEMO_PROFILES.exporter,
         id: newId,
         name: payload.name,
         email: payload.email,
@@ -389,33 +447,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         title: payload.title || 'Operations Lead',
         phone: payload.phone || '+91 44 2800 1000',
         location: payload.location || 'Chennai, India',
-        role: payload.role,
+        role: 'exporter',
         avatarInitials: initials || 'LC',
       });
       setIsAuthenticated(true);
-      if (payload.role !== 'exporter') {
-        const mappedCat = toBackendRole(payload.role) as ProviderCategory;
-        void registerEcosystemProvider({
-          user_id: newId,
-          company_name: payload.company,
-          category: mappedCat,
-          location: payload.location || 'Chennai',
-          country: 'India',
-          contact_name: payload.name,
-          contact_email: payload.email,
-          contact_phone: payload.phone || '+91 44 2800 1000',
-        }).then(() => refreshEcosystem());
-      }
       addToast({
-        title: 'Workspace account created',
+        title: 'Exporter workspace account created',
         description: `Registered ${payload.company} on LogiConnect.`,
         variant: 'success',
       });
     },
-    [addToast, refreshEcosystem]
+    [addToast]
   );
 
   const logout = useCallback(() => {
+    clearAuthToken();
     setIsAuthenticated(false);
     addToast({
       title: 'Signed out',
@@ -520,30 +566,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         variant: 'success',
       });
 
-      void createEcosystemShipmentApi(user.id, user.role, {
-        shipment_id: newShipment.reference,
-        shipment_name: newShipment.name,
-        exporter_name: user.company,
-        origin: newShipment.originLocation,
-        origin_port: newShipment.originPort,
-        destination: newShipment.destinationLocation,
-        destination_port: newShipment.destinationPort,
-        cargo_name: newShipment.cargoDescription || newShipment.name,
-        cargo_type: newShipment.cargoCategory || 'General Cargo',
-        hs_code: newShipment.hsCode || '0904.11',
-        gross_weight_kg: newShipment.weightKg || 1000,
-        container_type: newShipment.packagingType || '20ft Standard',
-        required_service_date: newShipment.expectedDeparture || '2026-07-01',
-      })
-        .then(() => refreshEcosystem())
-        .catch(() => {});
+      if (!USE_MOCK_DATA) {
+        void createEcosystemShipmentApi(user.id, user.role, {
+          shipment_id: newShipment.reference,
+          shipment_name: newShipment.name,
+          exporter_name: user.company,
+          origin: newShipment.originLocation,
+          origin_port: newShipment.originPort,
+          destination: newShipment.destinationLocation,
+          destination_port: newShipment.destinationPort,
+          cargo_name: newShipment.cargoDescription || newShipment.name,
+          cargo_type: newShipment.cargoCategory || 'General Cargo',
+          hs_code: newShipment.hsCode || '0904.11',
+          gross_weight_kg: newShipment.weightKg || 1000,
+          container_type: newShipment.packagingType || '20ft Standard',
+          required_service_date: newShipment.expectedDeparture || '2026-07-01',
+        })
+          .then(() => refreshEcosystem())
+          .catch((err) => {
+            addToast({
+              title: 'Ecosystem shipment sync failed',
+              description: err instanceof Error ? err.message : 'Unable to persist shipment.',
+              variant: 'error',
+            });
+          });
 
-      if (backendStatus.connected) {
-        generateBackendPlan(newShipment, user.id, user.role).then((plan) => {
-          if (plan) {
+        generateBackendPlan(newShipment, user.id, user.role)
+          .then((plan) => {
             setAiPlans((prev) => ({ ...prev, [newShipment.id]: plan }));
-          }
-        });
+          })
+          .catch(() => {
+            // Error toast and offline banner already surfaced by apiRequest
+          });
       }
 
       return newShipment;
@@ -652,6 +706,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [shipments, pushActivity, addToast]
   );
 
+  const applyBackendDocResult = useCallback(
+    (doc: DocumentItem, res: BackendDocumentResponse): DocumentItem => {
+      const backendMissing = res.validation?.missing_fields ?? [];
+      const backendIssues = [
+        ...(res.validation?.issues ?? []).map((i) => i.message),
+        ...(res.validation?.mismatches ?? []),
+        ...(res.metadata.last_error ? [res.metadata.last_error] : []),
+      ];
+      const passed =
+        res.metadata.validation_status.toLowerCase() === 'passed' &&
+        backendMissing.length === 0 &&
+        backendIssues.length === 0;
+      const procLower = res.metadata.processing_status.toLowerCase();
+      const reviewStatus: DocumentStatus =
+        procLower === 'quarantined' || procLower === 'processing_failed'
+          ? 'Rejected'
+          : passed
+            ? 'Validated'
+            : 'Needs Review';
+
+      const backendFields = res.extraction?.fields
+        ? Object.entries(res.extraction.fields).map(([key, item]) => {
+            const valStr =
+              item.value === null || item.value === undefined
+                ? ''
+                : Array.isArray(item.value)
+                  ? item.value.join(', ')
+                  : String(item.value);
+            return {
+              key,
+              label: key
+                .replace(/_/g, ' ')
+                .replace(/\b\w/g, (c) => c.toUpperCase()),
+              value: valStr,
+              confidence: Math.round((item.confidence ?? 0) * 100),
+              status: !valStr
+                ? ('missing' as const)
+                : item.review_required
+                  ? ('warning' as const)
+                  : ('matched' as const),
+            };
+          })
+        : doc.extractedFields;
+
+      return {
+        ...doc,
+        backendDocumentId: res.metadata.document_id,
+        version: res.metadata.version ?? doc.version ?? 1,
+        versionGroupId: res.metadata.version_group_id ?? res.metadata.document_id,
+        previousVersionId: res.metadata.previous_version_id ?? doc.previousVersionId,
+        processingStatus: passed ? 'Completed' : 'Flagged',
+        validationStatus: passed ? 'Passed' : 'Issues Found',
+        reviewStatus,
+        missingFields: backendMissing,
+        errors: backendIssues,
+        extractedFields: backendFields,
+      };
+    },
+    []
+  );
+
   const uploadDocument = useCallback(
     (payload: {
       shipmentId: string;
@@ -659,6 +774,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       type: DocumentItem['type'];
       fileName: string;
       fileSize: string;
+      file: File;
     }) => {
       const { date } = nowStamp();
       const shp = shipments.find((s) => s.id === payload.shipmentId);
@@ -673,6 +789,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         uploadDate: date,
         uploadedBy: user.name,
         uploadedByRole: user.role,
+        version: 1,
         processingStatus: 'Queued',
         validationStatus: 'Pending',
         reviewStatus: 'Uploaded',
@@ -702,56 +819,134 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       addToast({
         title: 'Document uploaded',
-        description: `${payload.fileName} is queued for extraction.`,
-        variant: 'success',
+        description: `${payload.fileName} is queued for processing.`,
+        variant: 'info',
       });
 
-      if (backendStatus.connected && shp) {
+      if (!USE_MOCK_DATA && shp) {
         ensureBackendShipmentSeeded(shp, user.id, user.role)
-          .then((ok) => {
-            if (!ok) return null;
-            return uploadAndProcessBackendDocument(
+          .then(() =>
+            uploadAndProcessBackendDocument(
               shp.reference,
-              payload.name,
-              payload.type,
-              payload.fileName,
+              payload.file,
               user.id,
               user.role
-            );
-          })
+            )
+          )
           .then((res) => {
-            if (!res) return;
-            const backendMissing = res.validation?.missing_fields ?? [];
-            const backendIssues = (res.validation?.issues ?? []).map((i) => i.message);
-            const passed =
-              res.metadata.validation_status.toLowerCase() === 'passed' ||
-              (backendMissing.length === 0 && backendIssues.length === 0);
+            const updated = applyBackendDocResult(newDoc, res);
             setDocuments((prev) =>
-              prev.map((d) =>
-                d.id === newDoc.id
-                  ? {
-                      ...d,
-                      processingStatus: passed ? 'Completed' : 'Flagged',
-                      validationStatus: passed ? 'Passed' : 'Issues Found',
-                      reviewStatus: passed ? 'Validated' : 'Needs Review',
-                      missingFields: backendMissing,
-                      errors: backendIssues,
-                    }
-                  : d
-              )
+              prev.map((d) => (d.id === newDoc.id ? updated : d))
             );
+            const issueCount = updated.errors.length + updated.missingFields.length;
+            addToast({
+              title:
+                updated.validationStatus === 'Passed'
+                  ? `Validation passed: ${payload.fileName}`
+                  : `Validation flagged ${issueCount} issue(s): ${payload.fileName}`,
+              description:
+                issueCount > 0
+                  ? [...updated.errors, ...updated.missingFields].slice(0, 2).join(' · ')
+                  : 'Document processed and validated cleanly.',
+              variant: updated.validationStatus === 'Passed' ? 'success' : 'warning',
+            });
             triggerDocumentAutomation(
               res.metadata.document_id,
               ['in_app'],
               user.id,
               user.role
             );
+          })
+          .catch(() => {
+            // Error toast and offline banner already surfaced by apiRequest
           });
       }
 
       return newDoc;
     },
-    [shipments, user, pushActivity, addToast, backendStatus.connected]
+    [shipments, user, pushActivity, addToast, applyBackendDocResult]
+  );
+
+  const uploadCorrectedDocumentVersion = useCallback(
+    async (docId: string, file: File): Promise<DocumentItem | null> => {
+      const existing = documents.find((d) => d.id === docId);
+      if (!existing) return null;
+      const { date } = nowStamp();
+      const kb = Math.max(1, Math.round(file.size / 1024));
+      const fileSize = kb > 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`;
+      const nextVerNum = (existing.version ?? 1) + 1;
+
+      if (!USE_MOCK_DATA && existing.backendDocumentId) {
+        try {
+          const res = await uploadCorrectedDocumentVersionApi(
+            existing.backendDocumentId,
+            file,
+            user.id,
+            user.role,
+            existing.shipmentRef
+          );
+          const nextDocBase: DocumentItem = {
+            ...existing,
+            id: `doc-${Date.now().toString().slice(-4)}`,
+            fileName: file.name,
+            fileSize,
+            uploadDate: date,
+            uploadedBy: user.name,
+            uploadedByRole: user.role,
+            version: res.metadata.version ?? nextVerNum,
+            versionGroupId:
+              res.metadata.version_group_id ?? existing.versionGroupId ?? existing.backendDocumentId,
+            previousVersionId: existing.backendDocumentId,
+          };
+          const updated = applyBackendDocResult(nextDocBase, res);
+          setDocuments((prev) => [updated, ...prev]);
+          pushActivity(
+            existing.shipmentId,
+            existing.shipmentRef,
+            'document_uploaded',
+            `${existing.type} v${updated.version} uploaded`,
+            `Corrected file ${file.name} (${fileSize}) uploaded and validated.`
+          );
+          addToast({
+            title: `Corrected version v${updated.version} uploaded`,
+            description:
+              updated.validationStatus === 'Passed'
+                ? 'Backend validation passed.'
+                : `${updated.errors.length + updated.missingFields.length} issue(s) remain.`,
+            variant: updated.validationStatus === 'Passed' ? 'success' : 'warning',
+          });
+          return updated;
+        } catch {
+          return null;
+        }
+      }
+
+      const localNext: DocumentItem = {
+        ...existing,
+        id: `doc-${Date.now().toString().slice(-4)}`,
+        fileName: file.name,
+        fileSize,
+        uploadDate: date,
+        uploadedBy: user.name,
+        uploadedByRole: user.role,
+        version: nextVerNum,
+        versionGroupId: existing.versionGroupId ?? existing.id,
+        previousVersionId: existing.id,
+        processingStatus: 'Completed',
+        validationStatus: 'Passed',
+        reviewStatus: 'Validated',
+        missingFields: [],
+        errors: [],
+      };
+      setDocuments((prev) => [localNext, ...prev]);
+      addToast({
+        title: `Corrected version v${nextVerNum} uploaded`,
+        description: `${file.name} added to version history.`,
+        variant: 'success',
+      });
+      return localNext;
+    },
+    [documents, user, applyBackendDocResult, pushActivity, addToast]
   );
 
   const processDocument = useCallback(
@@ -791,6 +986,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateDocumentFields = useCallback(
     (docId: string, fields: DocumentItem['extractedFields'], reviewerNotes?: string) => {
+      const targetDoc = documents.find((d) => d.id === docId);
       const missing = fields.filter((f) => !f.value.trim()).map((f) => f.label);
       setDocuments((prev) =>
         prev.map((doc) =>
@@ -811,8 +1007,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : doc
         )
       );
+
+      if (!USE_MOCK_DATA && targetDoc?.backendDocumentId) {
+        const decisions = fields
+          .filter((f) => f.value.trim())
+          .map((f) => ({
+            field_name: f.key,
+            action: 'corrected' as const,
+            corrected_value: f.value,
+          }));
+        if (decisions.length > 0) {
+          void reviewBackendDocumentApi(
+            targetDoc.backendDocumentId,
+            {
+              decisions,
+              review_note: reviewerNotes,
+            },
+            user.id,
+            user.role
+          )
+            .then((res) => {
+              setDocuments((prev) =>
+                prev.map((d) => (d.id === docId ? applyBackendDocResult(d, res) : d))
+              );
+            })
+            .catch(() => {
+              // Error toast surfaced by apiRequest
+            });
+        }
+      }
+
       addToast({
-        title: 'Extracted fields updated',
+        title: 'Document details updated',
         description:
           missing.length === 0
             ? 'All required fields populated and validated.'
@@ -820,7 +1046,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         variant: missing.length === 0 ? 'success' : 'warning',
       });
     },
-    [addToast]
+    [documents, user.id, user.role, applyBackendDocResult, addToast]
   );
 
   const updateDocumentStatus = useCallback(
@@ -845,6 +1071,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         })
       );
       if (target) {
+        if (
+          !USE_MOCK_DATA &&
+          target.backendDocumentId &&
+          (status === 'Approved' || status === 'Rejected')
+        ) {
+          void reviewBackendDocumentApi(
+            target.backendDocumentId,
+            {
+              overall_approval: status === 'Approved' ? 'approved' : 'rejected',
+              review_note: notes,
+            },
+            user.id,
+            user.role
+          )
+            .then((res) => {
+              setDocuments((prev) =>
+                prev.map((d) => (d.id === docId ? applyBackendDocResult(d, res) : d))
+              );
+            })
+            .catch(() => {
+              // Error toast surfaced by apiRequest
+            });
+        }
         if (status === 'Approved' || status === 'Validated') {
           setChecklists((prev) =>
             prev.map((c) =>
@@ -869,7 +1118,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
     },
-    [user.name, pushActivity, addToast]
+    [user.id, user.name, user.role, applyBackendDocResult, pushActivity, addToast]
   );
 
   const createTask = useCallback(
@@ -896,19 +1145,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         variant: 'success',
       });
 
-      if (backendStatus.connected && shp) {
-        ensureBackendShipmentSeeded(shp, user.id, user.role).then((ok) => {
-          if (!ok) return;
-          createBackendTask(
-            shp.reference,
-            payload.title,
-            payload.description,
-            payload.dueDate,
-            payload.priority,
-            user.id,
-            user.role
-          );
-        });
+      if (!USE_MOCK_DATA && shp) {
+        ensureBackendShipmentSeeded(shp, user.id, user.role)
+          .then(() =>
+            createBackendTask(
+              shp.reference,
+              payload.title,
+              payload.description,
+              payload.dueDate,
+              payload.priority,
+              user.id,
+              user.role
+            )
+          )
+          .catch(() => {
+            // Error toast and offline banner already surfaced by apiRequest
+          });
       }
     },
     [shipments, user.id, user.role, pushActivity, addToast, backendStatus.connected]
@@ -1083,25 +1335,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         variant: 'success',
       });
 
-      if (backendStatus.connected) {
-        generateBackendPlan(shp, user.id, user.role).then((backendPlan) => {
-          if (!backendPlan) return;
-          setAiPlans((prev) => {
-            const existing = prev[shipmentId];
-            return {
-              ...prev,
-              [shipmentId]: {
-                ...backendPlan,
-                ports: backendPlan.ports.length > 0 ? backendPlan.ports : (existing?.ports ?? []),
-                routes: backendPlan.routes.length > 0 ? backendPlan.routes : (existing?.routes ?? []),
-                partners:
-                  backendPlan.partners.length > 0
-                    ? backendPlan.partners
-                    : (existing?.partners ?? []),
-              },
-            };
+      if (!USE_MOCK_DATA) {
+        generateBackendPlan(shp, user.id, user.role)
+          .then((backendPlan) => {
+            setAiPlans((prev) => {
+              const existing = prev[shipmentId];
+              return {
+                ...prev,
+                [shipmentId]: {
+                  ...backendPlan,
+                  ports: backendPlan.ports.length > 0 ? backendPlan.ports : (existing?.ports ?? []),
+                  routes: backendPlan.routes.length > 0 ? backendPlan.routes : (existing?.routes ?? []),
+                  partners:
+                    backendPlan.partners.length > 0
+                      ? backendPlan.partners
+                      : (existing?.partners ?? []),
+                },
+              };
+            });
+          })
+          .catch(() => {
+            // Error toast and offline banner already surfaced by apiRequest
           });
-        });
       }
     },
     [shipments, user.id, user.role, pushActivity, addToast, backendStatus.connected]
@@ -1112,71 +1367,64 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const shp = shipments.find((s) => s.id === shipmentId);
       if (!shp) return;
 
-      if (!backendStatus.connected) {
+      if (USE_MOCK_DATA) {
         addToast({
-          title: '5-Agent backend offline',
-          description: 'Running in local demo state. Start the Python FastAPI server on port 8000 for live agent coordination.',
-          variant: 'warning',
+          title: 'Mock mode enabled',
+          description: 'VITE_USE_MOCK=true is active; skipping live 5-agent backend sync.',
+          variant: 'info',
         });
         return;
       }
 
       setCoordinationPhase(`Seeding ${shp.reference}...`);
-      const seeded = await ensureBackendShipmentSeeded(shp, user.id, user.role);
-      if (!seeded) {
-        setCoordinationPhase(null);
+      try {
+        await ensureBackendShipmentSeeded(shp, user.id, user.role);
+        setCoordinationPhase('Running Blocker & Coordinator Agents...');
+        const [backendBlockers, coordResult] = await Promise.all([
+          analyzeBackendBlockers(shp.reference, shp.id, user.id, user.role),
+          runBackendCoordinationCycle(shp.reference, user.id, user.role),
+        ]);
+
+        if (backendBlockers.length > 0) {
+          setAlerts((prev) => {
+            const existingIds = new Set(prev.map((a) => a.id));
+            const fresh = backendBlockers.filter((b) => !existingIds.has(b.id));
+            return [...fresh, ...prev];
+          });
+        }
+
+        if (coordResult.updates.length > 0) {
+          setActivities((prev) => {
+            const existingIds = new Set(prev.map((a) => a.id));
+            const fresh: ActivityEvent[] = coordResult.updates
+              .filter((u) => !existingIds.has(u.update_id))
+              .map((u) => ({
+                id: u.update_id,
+                shipmentId: shp.id,
+                shipmentRef: shp.reference,
+                type: 'planning_generated',
+                title: u.title,
+                description: u.message,
+                date: u.created_at.slice(0, 10),
+                time: u.created_at.slice(11, 16),
+                actorName: 'Coordinator & Update Agents',
+                actorRole: 'ai_planner',
+                actorCompany: 'LogiConnect Multi-Agent Bus',
+              }));
+            return [...fresh, ...prev];
+          });
+        }
+
         addToast({
-          title: 'Agent sync skipped',
-          description: `Unable to initialize ${shp.reference} in backend.`,
-          variant: 'warning',
+          title: `5-Agent Coordination Completed`,
+          description: `${coordResult.cycle.rounds_executed} round(s), ${backendBlockers.length} blocker(s) checked, ${coordResult.updates.length} update(s).`,
+          variant: 'success',
         });
-        return;
+      } catch {
+        // Error toast and offline banner already surfaced by apiRequest
+      } finally {
+        setCoordinationPhase(null);
       }
-
-      setCoordinationPhase('Running Blocker & Coordinator Agents...');
-      const [backendBlockers, coordResult] = await Promise.all([
-        analyzeBackendBlockers(shp.reference, shp.id, user.id, user.role),
-        runBackendCoordinationCycle(shp.reference, user.id, user.role),
-      ]);
-
-      if (backendBlockers && backendBlockers.length > 0) {
-        setAlerts((prev) => {
-          const existingIds = new Set(prev.map((a) => a.id));
-          const fresh = backendBlockers.filter((b) => !existingIds.has(b.id));
-          return [...fresh, ...prev];
-        });
-      }
-
-      if (coordResult && coordResult.updates.length > 0) {
-        setActivities((prev) => {
-          const existingIds = new Set(prev.map((a) => a.id));
-          const fresh: ActivityEvent[] = coordResult.updates
-            .filter((u) => !existingIds.has(u.update_id))
-            .map((u) => ({
-              id: u.update_id,
-              shipmentId: shp.id,
-              shipmentRef: shp.reference,
-              type: 'planning_generated',
-              title: u.title,
-              description: u.message,
-              date: u.created_at.slice(0, 10),
-              time: u.created_at.slice(11, 16),
-              actorName: 'Coordinator & Update Agents',
-              actorRole: 'ai_planner',
-              actorCompany: 'LogiConnect Multi-Agent Bus',
-            }));
-          return [...fresh, ...prev];
-        });
-      }
-
-      setCoordinationPhase(null);
-      addToast({
-        title: `5-Agent Coordination Completed`,
-        description: coordResult
-          ? `${coordResult.cycle.rounds_executed} round(s), ${backendBlockers?.length ?? 0} blocker(s) checked, ${coordResult.updates.length} update(s).`
-          : `Blocker scan finished (${backendBlockers?.length ?? 0} blockers found).`,
-        variant: 'success',
-      });
     },
     [shipments, backendStatus.connected, user.id, user.role, addToast]
   );
@@ -1570,6 +1818,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isAuthenticated,
         user,
         login,
+        loginWithSession,
         register,
         logout,
         switchRole,
@@ -1583,6 +1832,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         documents,
         checklists,
         uploadDocument,
+        uploadCorrectedDocumentVersion,
         processDocument,
         updateDocumentFields,
         updateDocumentStatus,
@@ -1617,6 +1867,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         billOfLadings,
         updateBillOfLadingStatus,
         backendStatus,
+        backendOffline,
+        backendOfflineReason,
         coordinationPhase,
         syncShipmentWithAgents,
         ecosystemOverview,

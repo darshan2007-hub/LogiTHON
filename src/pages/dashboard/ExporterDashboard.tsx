@@ -362,6 +362,11 @@ export const ExporterDashboard: React.FC = () => {
                     <p className="text-[11px] text-[#77736D]">
                       {doc.shipmentRef} · {doc.type}
                     </p>
+                    {(doc.errors.length > 0 || doc.missingFields.length > 0) && (
+                      <p className="mt-0.5 text-[11px] text-[#B42318] truncate">
+                        {doc.errors[0] || `Missing: ${doc.missingFields.join(', ')}`}
+                      </p>
+                    )}
                   </div>
                   <StatusBadge status={doc.reviewStatus} />
                 </Link>
@@ -369,7 +374,7 @@ export const ExporterDashboard: React.FC = () => {
               {flaggedDocs.length > 0 && (
                 <div className="flex items-center gap-2 bg-[#FDF4ED] px-4 py-2.5 text-xs text-[#9A3412]">
                   <FileWarning className="h-4 w-4 shrink-0" />
-                  <span>{flaggedDocs.length} document(s) need field correction.</span>
+                  <span>{flaggedDocs.length} document(s) have validation issues or missing details.</span>
                 </div>
               )}
             </div>

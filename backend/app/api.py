@@ -9,10 +9,11 @@ import json
 import os
 import time
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Union
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, File, Query, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,6 +38,7 @@ from app.collaboration_service import (
 )
 from app.coordinator_agent import CoordinationAuthorizationError, CoordinatorAgent
 from app.coordinator_service import CoordinationValidationError, CoordinatorService
+from app.demo_users import DemoLoginRequest, DemoLoginResponse, authenticate_demo_user
 from app.data_loader import (
     ConcurrentUpdateError,
     DataLoaderError,
@@ -143,17 +145,20 @@ from app.schemas import (
     CollaborationRecord,
     CollaborationRespondRequest,
     CollaborationStatus,
+    ConfirmDocumentUploadRequest,
     CoordinationRunRequest,
     CoordinatorCycleResponse,
     DeliveryClaimRequest,
     DeliveryStatus,
     DeliveryUpdateRequest,
+    DocumentDeleteResponse,
     DocumentExtractionResult,
     DocumentListResponse,
     DocumentMetadata,
     DocumentProcessResponse,
     DocumentReviewRequest,
     DocumentValidationResult,
+    DocumentVersionHistoryResponse,
     EventDelivery,
     EventDeliveryListResponse,
     EventDeliveryStatus,
@@ -165,6 +170,9 @@ from app.schemas import (
     PartnerServiceType,
     PortRecord,
     PortType,
+    PresignDocumentDownloadResponse,
+    PresignDocumentUploadRequest,
+    PresignDocumentUploadResponse,
     RouteRecord,
     ShipmentCollaborationsResponse,
     ShipmentCoordinationState,
@@ -1629,6 +1637,76 @@ def create_app() -> FastAPI:
             llm_enabled=llm_enabled,
         )
 
+    def _perform_demo_login(
+        payload: DemoLoginRequest,
+        data_loader: LogisticsDataLoader,
+    ) -> DemoLoginResponse:
+        if os.getenv("ALLOW_DEMO_LOGIN", "false").strip().lower() != "true":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Demo login is disabled. Set ALLOW_DEMO_LOGIN=true to enable.",
+            )
+        user = authenticate_demo_user(
+            payload.email,
+            payload.password,
+            state_dir=Path(data_loader.state_dir),
+        )
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid demo email or password.",
+            )
+        ttl_seconds = int(os.getenv("USER_AUTH_TTL_SECONDS", "3600") or "3600")
+        try:
+            # Role is strictly fixed server-side from the stored user record, never from the client.
+            token = create_signed_user_token(
+                user.user_id,
+                role=user.role,
+                ttl_seconds=ttl_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        return DemoLoginResponse(
+            access_token=token,
+            token_type="bearer",
+            expires_in=ttl_seconds,
+            user_id=user.user_id,
+            email=user.email,
+            name=user.name,
+            company=user.company,
+            role=user.role,
+            avatar_initials=user.avatar_initials,
+        )
+
+    @application.post(
+        "/auth/demo-login",
+        response_model=DemoLoginResponse,
+        tags=["Auth"],
+        summary="Authenticate a seeded demo user and issue a signed JWT (requires ALLOW_DEMO_LOGIN=true)",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    )
+    def demo_login_root(
+        payload: DemoLoginRequest,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    ) -> DemoLoginResponse:
+        return _perform_demo_login(payload, data_loader)
+
+    @application.post(
+        "/api/v1/auth/demo-login",
+        response_model=DemoLoginResponse,
+        tags=["Auth"],
+        summary="Authenticate a seeded demo user and issue a signed JWT (requires ALLOW_DEMO_LOGIN=true)",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+    )
+    def demo_login_v1(
+        payload: DemoLoginRequest,
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+    ) -> DemoLoginResponse:
+        return _perform_demo_login(payload, data_loader)
+
     @application.post(
         "/api/v1/planning/generate",
         response_model=LogisticsPlanResponse,
@@ -2295,6 +2373,144 @@ def create_app() -> FastAPI:
         )
         return doc_service.process_document(document_id, force_reprocess=force_reprocess)
 
+    @application.post(
+        "/api/v1/shipments/{shipment_id}/documents/presign",
+        response_model=PresignDocumentUploadResponse,
+        tags=["Documents"],
+        summary="Generate a short-lived AWS S3 presigned upload URL for direct browser upload",
+        responses={
+            400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            500: {"model": ErrorResponse},
+        },
+    )
+    def presign_shipment_document_upload(
+        shipment_id: str,
+        payload: PresignDocumentUploadRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        doc_service: DocumentService = Depends(get_document_service),
+    ) -> PresignDocumentUploadResponse:
+        _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="generate presigned S3 document upload URL",
+        )
+        result = doc_service.presign_upload(
+            shipment_id=shipment_id,
+            filename=payload.filename,
+            content_type=payload.content_type,
+            file_size=payload.file_size,
+            replaces_document_id=payload.replaces_document_id,
+        )
+        return PresignDocumentUploadResponse(**result)
+
+    @application.post(
+        "/api/v1/shipments/{shipment_id}/documents/confirm",
+        response_model=DocumentMetadata,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Documents"],
+        summary="Verify S3 object, persist PostgreSQL document metadata, and trigger processing",
+        responses={
+            400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            500: {"model": ErrorResponse},
+        },
+    )
+    def confirm_shipment_document_upload(
+        shipment_id: str,
+        payload: ConfirmDocumentUploadRequest,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        doc_service: DocumentService = Depends(get_document_service),
+    ) -> DocumentMetadata:
+        _authorize_shipment_access(actor_ctx.actor_id, shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="confirm S3 shipment document upload",
+        )
+        metadata, _ = doc_service.confirm_s3_upload(
+            shipment_id=shipment_id,
+            object_key=payload.object_key,
+            filename=payload.filename,
+            content_type=payload.content_type,
+            file_size=payload.file_size,
+            document_type=payload.document_type,
+            uploaded_by=actor_ctx.actor_id,
+            auto_process=payload.auto_process,
+            replaces_document_id=payload.replaces_document_id,
+        )
+        return metadata
+
+    @application.get(
+        "/api/v1/documents/{document_id}/download-url",
+        response_model=PresignDocumentDownloadResponse,
+        tags=["Documents"],
+        summary="Generate a short-lived authorized S3 download URL (never public)",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            500: {"model": ErrorResponse},
+        },
+    )
+    def get_document_download_url(
+        document_id: str,
+        actor_id: str = Depends(require_authenticated_shipment_actor),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        doc_service: DocumentService = Depends(get_document_service),
+    ) -> PresignDocumentDownloadResponse:
+        doc = doc_service.get_document(document_id)
+        _authorize_shipment_access(actor_id, doc.shipment_id, data_loader)
+        metadata, url, ttl = doc_service.get_presigned_download_url(document_id)
+        return PresignDocumentDownloadResponse(
+            document_id=metadata.document_id,
+            download_url=url,
+            expires_in_seconds=ttl,
+            filename=metadata.original_filename,
+            mime_type=metadata.mime_type,
+        )
+
+    @application.delete(
+        "/api/v1/documents/{document_id}",
+        response_model=DocumentDeleteResponse,
+        tags=["Documents"],
+        summary="Delete a document from storage and PostgreSQL after authorization",
+        responses={
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            500: {"model": ErrorResponse},
+        },
+    )
+    def delete_shipment_document(
+        document_id: str,
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        doc_service: DocumentService = Depends(get_document_service),
+    ) -> DocumentDeleteResponse:
+        doc = doc_service.get_document(document_id)
+        _authorize_shipment_access(actor_ctx.actor_id, doc.shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="delete shipment document",
+        )
+        deleted_meta = doc_service.delete_document(document_id, actor_id=actor_ctx.actor_id)
+        return DocumentDeleteResponse(
+            document_id=deleted_meta.document_id,
+            shipment_id=deleted_meta.shipment_id,
+            deleted=True,
+        )
+
     @application.get(
         "/api/v1/documents/{document_id}/download",
         tags=["Documents"],
@@ -2399,6 +2615,76 @@ def create_app() -> FastAPI:
             action_description="review or approve shipment document fields",
         )
         return doc_service.review_document(document_id, payload, reviewer_id=actor_ctx.actor_id)
+
+    @application.post(
+        "/api/v1/documents/{document_id}/versions",
+        response_model=DocumentMetadata,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Documents"],
+        summary="Upload a corrected version of an existing shipment document",
+        responses={
+            400: {"model": ErrorResponse},
+            401: {"model": ErrorResponse},
+            403: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+        },
+    )
+    async def upload_corrected_document_version(
+        document_id: str,
+        file: UploadFile = File(...),
+        auto_process: bool = Query(default=True),
+        actor_ctx: AuthenticatedActorContext = Depends(require_authenticated_actor_context),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        doc_service: DocumentService = Depends(get_document_service),
+    ) -> DocumentMetadata:
+        existing = doc_service.get_document(document_id)
+        _authorize_shipment_access(actor_ctx.actor_id, existing.shipment_id, data_loader)
+        _authorize_stakeholder_role(
+            actor_ctx,
+            _OPERATIONAL_WRITE_ROLES,
+            action_description="upload corrected shipment document version",
+        )
+        max_allowed = doc_service.storage_config.max_bytes
+        chunks: List[bytes] = []
+        total_read = 0
+        while True:
+            chunk = await file.read(65536)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_allowed:
+                raise OversizedDocumentError(
+                    f"Uploaded file exceeds max allowed size ({doc_service.storage_config.max_document_size_mb:g} MB)."
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        metadata, _ = doc_service.upload_corrected_version(
+            document_id=document_id,
+            filename=file.filename,
+            content_type=file.content_type,
+            data=raw_bytes,
+            uploaded_by=actor_ctx.actor_id,
+            auto_process=auto_process,
+        )
+        return metadata
+
+    @application.get(
+        "/api/v1/documents/{document_id}/versions",
+        response_model=DocumentVersionHistoryResponse,
+        tags=["Documents"],
+        summary="Retrieve version history for a shipment document",
+        responses={401: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    )
+    def get_document_version_history(
+        document_id: str,
+        actor_id: str = Depends(require_authenticated_shipment_actor),
+        data_loader: LogisticsDataLoader = Depends(get_data_loader),
+        doc_service: DocumentService = Depends(get_document_service),
+    ) -> DocumentVersionHistoryResponse:
+        doc = doc_service.get_document(document_id)
+        _authorize_shipment_access(actor_id, doc.shipment_id, data_loader)
+        return doc_service.get_version_history(document_id)
 
     @application.post(
         "/api/v1/shipments/{shipment_id}/blockers/analyze",

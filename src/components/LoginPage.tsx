@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { STAKEHOLDERS, StakeholderId } from '../data/shipmentData';
+import { toFrontendRole } from '../lib/roles';
+import { demoLoginApi, DemoLoginResponse, USE_MOCK_DATA } from '../services/backendApi';
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,7 +13,11 @@ import {
 } from 'lucide-react';
 
 interface LoginPageProps {
-  onLoginSuccess: (role: StakeholderId, email: string) => void;
+  onLoginSuccess: (
+    role: StakeholderId,
+    email: string,
+    session?: DemoLoginResponse
+  ) => void;
   onReplayIntro: () => void;
 }
 
@@ -83,30 +89,55 @@ export const LoginPage: React.FC<LoginPageProps> = ({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   const matchedAccount = resolveAccountFromEmail(email);
   const matchedStakeholder = matchedAccount
     ? STAKEHOLDERS.find((s) => s.id === matchedAccount.role)
     : undefined;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
 
-    const account = resolveAccountFromEmail(email);
-    if (!account) {
+    if (USE_MOCK_DATA) {
+      const account = resolveAccountFromEmail(email);
+      if (!account) {
+        setError(
+          'Unrecognized domain. Use an ID ending with @exporter.com, @forwarder.com, @transporter.com, @customs.com, @shippingline.com, or @warehouse.com.'
+        );
+        return;
+      }
+
+      if (password !== account.password) {
+        setError('Invalid password. For testing, use demo password: demo1234');
+        return;
+      }
+
+      onLoginSuccess(account.role, email.trim());
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const session = await demoLoginApi(email.trim(), password);
+      const frontendRole = toFrontendRole(session.role);
+      const stakeholderId: StakeholderId =
+        frontendRole === 'freight_forwarder'
+          ? 'forwarder'
+          : frontendRole === 'shipping_liner'
+            ? 'shipping_line'
+            : frontendRole;
+      onLoginSuccess(stakeholderId, session.email, session);
+    } catch (err) {
       setError(
-        'Unrecognized domain. Use an ID ending with @exporter.com, @forwarder.com, @transporter.com, @customs.com, @shippingline.com, or @warehouse.com.'
+        err instanceof Error
+          ? err.message
+          : 'Unable to sign in. Verify your credentials and backend connection.'
       );
-      return;
+    } finally {
+      setSubmitting(false);
     }
-
-    if (password !== account.password) {
-      setError('Invalid password. For testing, use demo password: demo1234');
-      return;
-    }
-
-    onLoginSuccess(account.role, email.trim());
   };
 
   return (
@@ -248,9 +279,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
 
             <button
               type="submit"
-              className="w-full py-4 bg-[#0052CC] hover:bg-[#1D6FF2] text-white font-mono-tech text-xs uppercase tracking-[0.18em] font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              disabled={submitting}
+              className="w-full py-4 bg-[#0052CC] hover:bg-[#1D6FF2] disabled:opacity-60 text-white font-mono-tech text-xs uppercase tracking-[0.18em] font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
-              Sign In
+              {submitting ? 'Signing In...' : 'Sign In'}
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
